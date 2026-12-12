@@ -53,9 +53,10 @@ enum Outcome {
 }
 
 /// The forbidden modes: each must be stopped.
-const FORBIDDEN: [&str; 12] = [
+const FORBIDDEN: [&str; 22] = [
     "fork", "write", "unlink", "rename", "chmod", "socket", "signal", "nice", "affinity", "rlimit",
-    "ptrace", "ioctl",
+    "ptrace", "ioctl", "setown", "asyncfl", "setsig", "fioasync", "ptracer", "shm", "mmapw",
+    "iouring", "killpg", "setsid",
 ];
 
 struct Setup {
