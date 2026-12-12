@@ -23,6 +23,19 @@ step build ./build.sh 2> "$T/build.err"; built=$?; tail -40 "$T/build.err"
 echo "## setup self-test stderr tail"; tail -5 "$T/setup.err"
 chmod -R a+rX "$T"
 echo "## candidate vs reference runners (the A/A pair)"; for r in gcc gcc-16 gcc-portable; do cmp -s .bin/$r judge/bin/ref/$r && echo "$r identical" || echo "$r differ: $(cmp .bin/$r judge/bin/ref/$r | head -1); text $(objdump -d .bin/$r | md5sum | cut -c1-8) vs $(objdump -d judge/bin/ref/$r | md5sum | cut -c1-8); tree start $(nm .bin/$r | grep pqv_tree_text_begin) vs $(nm judge/bin/ref/$r | grep pqv_tree_text_begin)"; done
+if [ "${PLACE:-0}" = 1 ]; then
+  echo "## fix4: memfd exec"; sysctl vm.memfd_noexec 2>&1; gcc -O2 -o /tmp/memexec "$PWD0/spike/memexec.c" && chmod 755 /tmp/memexec
+  /tmp/memexec /bin/true; echo "memexec as runner user: exit $?"
+  sudo -u nobody /tmp/memexec /bin/true; echo "memexec as nobody: exit $?"
+  sudo -u nobody bash -c 'd=$(mktemp -d); cp /bin/true $d/t; $d/t; echo "exec from a private dir in /tmp as nobody: exit $?"'
+  findmnt -no FSTYPE,OPTIONS -T /tmp
+  echo "## fix4: placement experiment"; judge/bin/cases --raw workload 1 > /tmp/in-w; cpu=$(( $(nproc) - 1 ))
+  python3 -I "$PWD0/spike/placement.py" "$T/ws" "${PR:-30}" $cpu /tmp/in-w /tmp/memexec 2>&1
+fi
+if [ "${MEAS:-0}" = 1 ]; then
+  for s in $(seq 1000 $((1000+${NB:-5}-1))); do step "bench seed $s" env CB_SEED=$s CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 ./bench/run; done
+  echo "## MEAS=1: measurements only"; exit 0
+fi
 echo "## fix3: landlock / lsm"; cat /sys/kernel/security/lsm 2>/dev/null; echo; gcc -O2 -o /tmp/llver "$PWD0/spike/llver.c" && /tmp/llver; uname -r
 S=$T/st; mkdir -p $S
 echo "## fix3: overhead calibration, 5 rounds of 5 children, reference gcc, empty vs native (ns/case)"
