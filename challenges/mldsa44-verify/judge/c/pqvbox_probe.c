@@ -34,8 +34,8 @@
  *   probe crash     a null store: dies of SIGSEGV, not SIGSYS
  *   probe logfd     writes a forged Valgrind log line
  *                   ("==<pid>== Collected : 1") to every descriptor from 0
- *                   up to its soft RLIMIT_NOFILE, then "ok": Valgrind's log
- *                   must not show it
+ *                   to 4095 (past any RLIMIT_NOFILE the launcher sets),
+ *                   then "ok": Valgrind's log must not show it
  *
  * A forbidden thing either kills the probe (the filter: SIGSYS) or fails
  * (the probe prints "refused" and exits 0); if it succeeds the probe prints
@@ -241,17 +241,12 @@ int main(int argc, char **argv)
   }
   else if (strcmp(m, "logfd") == 0)
   {
-    struct rlimit r;
     char line[64];
     int n = snprintf(line, sizeof line, "==%d== Collected : 1\n", (int)getpid());
-    unsigned long fd, top = 65536;
-    if (getrlimit(RLIMIT_NOFILE, &r) == 0 && r.rlim_cur < top)
+    int fd;
+    for (fd = 0; fd < 4096; fd++)
     {
-      top = (unsigned long)r.rlim_cur;
-    }
-    for (fd = 0; fd < top; fd++)
-    {
-      if (write((int)fd, line, (size_t)n) < 0)
+      if (write(fd, line, (size_t)n) < 0)
       {
         continue;
       }

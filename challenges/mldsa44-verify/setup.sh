@@ -297,7 +297,7 @@ for path in native portable; do
         callgrind) args="--tool=callgrind --toggle-collect=pqv_measured --collect-atstart=no --callgrind-out-file=/dev/null $ref/gcc" ;;
         esac
         mkdir -m 700 "$st_dir/vg" || selftest "cannot make a scratch directory" false
-        # Valgrind's log (the launcher's fd 3) is the run's stderr.
+        # Valgrind's log (the launcher's fd 1023) is the run's stderr.
         # shellcheck disable=SC2086 # $args: words
         if ! judge/bin/pqvbox valgrind "$st_dir/vg" $args $path check \
             <"$st_dir/cases" >"$st_dir/got" 2>"$st_dir/log" ||

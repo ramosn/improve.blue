@@ -8,14 +8,14 @@
  *   pqvbox qemu <guest> [args...]              < cases  (x86_64 hosts)
  *       /usr/bin/qemu-aarch64-static <guest> args
  *   pqvbox valgrind <scratch> [options...] <program> [args...]  < cases
- *       /usr/bin/valgrind --log-fd=3 --vgdb=no options program args
+ *       /usr/bin/valgrind --log-fd=1023 --vgdb=no options program args
  *   pqvbox asan <program> [args...]            < cases
  *       program args (the sanitizer build's runner)
  *
  * In every profile, in order: PR_SET_NO_NEW_PRIVS; the descriptors set up
- * (0, 1 and 2 kept; valgrind: the judge's stderr moved to fd 3, Valgrind's
- * log, and /dev/null put on fd 2 for the client; every other descriptor
- * closed); hard core-file limit 0 and RLIMIT_NOFILE 1024; Landlock (valgrind:
+ * (0, 1 and 2 kept; valgrind: the judge's stderr moved to fd 1023,
+ * Valgrind's log, and /dev/null put on fd 2 for the client; every other
+ * descriptor closed); hard core-file limit 0 and RLIMIT_NOFILE 1024; Landlock (valgrind:
  * required, as its only bound on which files it may write; elsewhere a
  * second layer when the kernel has it; from ABI 6 also no signal to a
  * process outside the run and no abstract unix socket); the profile's
@@ -87,7 +87,12 @@
 #define PQVBOX_FAILED 125
 #define QEMU "/usr/bin/qemu-aarch64-static"
 #define VALGRIND "/usr/bin/valgrind"
-#define LOG_FD 3
+/* Valgrind's log descriptor: the top of the RLIMIT_NOFILE range set below
+ * (1024), inside the descriptors Valgrind keeps for itself (it lowers the
+ * client's limit by its reserve and refuses the client's calls on any
+ * descriptor at or above that). A low --log-fd stays open and writable by
+ * the client: Valgrind does not move a descriptor it was given. */
+#define LOG_FD 1023
 
 #if defined(__x86_64__)
 #define ARCH AUDIT_ARCH_X86_64
@@ -348,7 +353,7 @@ static void build_filter(enum profile p, unsigned pid)
     /* Writes: any descriptor (the process holds no file it may write but
      * its log, its pipe, /dev/null and what Landlock let it create beneath
      * the scratch directory). Opens and unlinks: Landlock decides. */
-    static const long v[] = {SYS_getppid, SYS_getuid,     SYS_geteuid,   SYS_getgid,
+    static const long v[] = {SYS_getppid, SYS_getuid,     SYS_geteuid,   SYS_getgid, SYS_getgroups,
                              SYS_getegid, SYS_getcwd,     SYS_getxattr,  SYS_sched_yield,
                              SYS_rt_sigtimedwait, SYS_write, SYS_openat, SYS_unlinkat,
                              SYS_pipe2,   SYS_faccessat,
@@ -486,15 +491,15 @@ static int landlock(const char *scratch)
 
 /* ---------------------------------------------------------------- main */
 
-static void close_from(unsigned lo)
+static void close_between(unsigned lo, unsigned hi)
 {
 #if defined(SYS_close_range)
-  if (syscall(SYS_close_range, lo, ~0U, 0) == 0)
+  if (syscall(SYS_close_range, lo, hi, 0) == 0)
   {
     return;
   }
 #endif
-  for (unsigned fd = lo; fd < 65536; fd++)
+  for (unsigned fd = lo; fd <= hi && fd < 65536; fd++)
   {
     close((int)fd);
   }
@@ -558,7 +563,7 @@ int main(int argc, char **argv)
     scratch = argv[2];
     check_scratch(scratch);
     args[k++] = (char *)VALGRIND;
-    args[k++] = (char *)"--log-fd=3";
+    args[k++] = (char *)"--log-fd=1023";
     args[k++] = (char *)"--vgdb=no";
     first = 3;
   }
@@ -593,19 +598,19 @@ int main(int argc, char **argv)
   }
   if (p == VALGRIND_P)
   {
-    /* Valgrind's log: the judge's stderr, on fd 3 (Valgrind moves it out of
-     * the client's reach and refuses the client's calls on it); the
-     * client's stderr: /dev/null. */
+    /* Valgrind's log: the judge's stderr, on LOG_FD (in Valgrind's own
+     * reserve, out of the client's reach); the client's stderr: /dev/null. */
     int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
     if (null < 0 || dup2(2, LOG_FD) != LOG_FD || dup2(null, 2) != 2)
     {
       fail("setting up Valgrind's log descriptor");
     }
-    close_from(LOG_FD + 1);
+    close_between(3, LOG_FD - 1);
+    close_between(LOG_FD + 1, ~0U);
   }
   else
   {
-    close_from(3);
+    close_between(3, ~0U);
   }
   /* No core files (written by the kernel, in the working directory). */
   if (setrlimit(RLIMIT_CORE, &nocore) != 0 || setrlimit(RLIMIT_NOFILE, &files) != 0)

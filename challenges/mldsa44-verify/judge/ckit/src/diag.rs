@@ -8,7 +8,8 @@
 //! - a run's position: the number of answers it gave before it failed, so a
 //!   case index, named from the judge's own case list ([`case_at`]);
 //! - Valgrind's log, on a descriptor the client cannot write (the launcher
-//!   puts the judge's stderr on fd 3 and gives Valgrind `--log-fd=3`;
+//!   puts the judge's stderr on fd 1023, inside Valgrind's own reserve of
+//!   descriptors, and gives Valgrind `--log-fd=1023`;
 //!   Valgrind moves it out of the client's descriptor range and refuses the
 //!   client's calls on it): only lines `==<pid>== ` of the process the judge
 //!   started, and in them only a memcheck error's kind from a fixed list

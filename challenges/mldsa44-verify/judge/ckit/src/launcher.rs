@@ -28,7 +28,7 @@ pub const SIGSYS: i32 = 31;
 pub enum Profile {
     /// `/usr/bin/qemu-aarch64-static <guest> ...` (x86_64 judges).
     Qemu,
-    /// `/usr/bin/valgrind --log-fd=3 --vgdb=no ...`: its log on the run's
+    /// `/usr/bin/valgrind --log-fd=1023 --vgdb=no ...`: its log on the run's
     /// stderr (the client's own stderr goes to /dev/null), TMPDIR a fresh
     /// private directory.
     Valgrind,
