@@ -71,12 +71,7 @@ fn setup(tag: &str) -> Option<Setup> {
     }
     let root = std::env::temp_dir().join(format!("pqvbox-test-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(root.join("judge/bin")).unwrap();
-    build(
-        "gcc-13",
-        "pqvbox.c",
-        &root.join(LAUNCHER),
-        &["-D_GNU_SOURCE"],
-    );
+    build("gcc-13", "pqvbox.c", &root.join(LAUNCHER), &[]);
     let probe = root.join("probe");
     build("gcc-13", "pqvbox_probe.c", &probe, &[]);
     Some(Setup { root, probe })

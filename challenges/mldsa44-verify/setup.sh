@@ -319,6 +319,7 @@ case "$RUNNERS" in *gcc-aarch64*)
     ;;
 esac
 rm -rf "$st_dir"
+echo "setup.sh: the launcher's self-test passed ($(judge/bin/pqvbox landlock) on this kernel)"
 
 secs=$(($(date +%s) - start))
 printf '{"ok": true, "judge": "%s", "cached": %s, "secs": %s}\n' "$key" "$cached" "$secs" >&3

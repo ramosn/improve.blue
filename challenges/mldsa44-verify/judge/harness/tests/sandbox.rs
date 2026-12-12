@@ -4,8 +4,8 @@
 //! could): whatever such a tree does inside the sandboxed child is the
 //! candidate's failure, never the judge's, and a system call outside the
 //! protocol kills it. One case at a time: while the tree runs on a case, no
-//! other case's bytes are anywhere in the child's memory (nor any case's in
-//! the supervisor's). Linux only, with gcc-13 and Valgrind's headers (as
+//! other case's bytes are anywhere in the child's memory (nor in the
+//! supervisor's). Linux only, with gcc-13 and Valgrind's headers (as
 //! setup.sh requires).
 #![cfg(target_os = "linux")]
 
@@ -379,10 +379,12 @@ fn only_the_current_case_is_in_the_childs_memory() {
             vec![5],
             "{mode}: the child's memory"
         );
-        assert_eq!(
-            cases_in_memory(sup),
-            Vec::<usize>::new(),
-            "{mode}: the supervisor's memory"
+        // The supervisor maps the shared slot to fill it, so it holds the
+        // current case too; no other (the rest are in the memfd, unmapped).
+        let s = cases_in_memory(sup);
+        assert!(
+            s.is_empty() || s == vec![5],
+            "{mode}: the supervisor's memory: {s:?}"
         );
         candidate(run.join().unwrap(), "time limit");
     }

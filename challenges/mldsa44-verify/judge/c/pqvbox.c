@@ -16,7 +16,10 @@
  * (0, 1 and 2 kept; valgrind: the judge's stderr moved to fd 3, Valgrind's
  * log, and /dev/null put on fd 2 for the client; every other descriptor
  * closed); hard core-file limit 0 and RLIMIT_NOFILE 1024; Landlock (valgrind:
- * required; elsewhere when the kernel has it); the profile's seccomp filter
+ * required, as its only bound on which files it may write; elsewhere a
+ * second layer when the kernel has it; from ABI 6 also no signal to a
+ * process outside the run and no abstract unix socket); the profile's
+ * seccomp filter
  * (architecture checked, x32 refused, default: kill the process); execve of
  * the tool with a fixed environment (empty; valgrind: TMPDIR=<scratch>).
  * The filter and Landlock are inherited across that execve and any later
@@ -42,8 +45,15 @@
  * the judge made for this run, never reads, and deletes afterwards) and
  * writing /dev/null. Writes: qemu only to fds 1 and 2; asan and valgrind
  * to any descriptor they hold (fds 0-2, valgrind's log, pipes they make,
- * valgrind's files beneath <scratch>). A process the filter kills dies of
- * SIGSYS.
+ * valgrind's files beneath <scratch>). Calls allowed only with fixed
+ * arguments: ioctl TCGETS; no prctl at all;
+ * fcntl (valgrind) F_GETFD, F_SETFD, F_GETFL, F_DUPFD, F_DUPFD_CLOEXEC and
+ * F_SETFL without O_ASYNC (F_SETOWN, F_SETOWN_EX, F_SETSIG, leases, notify,
+ * locks killed: with O_ASYNC the kernel would signal another process).
+ * None of System V IPC, POSIX message queues, io_uring, timers, eventfd,
+ * memfd, splice, tee, sendfile, copy_file_range, fallocate, setsid,
+ * setpgid, process_madvise, mount or namespaces is allowed. A process the
+ * filter kills dies of SIGSYS.
  *
  * Exit status: the tool's, or PQVBOX_FAILED (125) when the launcher itself
  * fails before the exec (the judge's failure, not the candidate's: the
@@ -59,7 +69,7 @@
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
-#include <linux/landlock.h>
+#include <linux/landlock.h> /* the syscall numbers' rule type only */
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <stddef.h>
@@ -196,6 +206,27 @@ static void allow_threads(void)
   ret(SECCOMP_RET_ALLOW);
 }
 
+/* fcntl: only the commands Valgrind was seen to use (descriptor flags,
+ * F_DUPFD to move its own descriptors out of the client's range, status
+ * flags) and F_SETFL without O_ASYNC. Everything else kills: F_SETOWN,
+ * F_SETOWN_EX and F_SETSIG (with O_ASYNC the kernel signals the owner, which
+ * may be another process), F_SETLEASE, F_NOTIFY, F_SETPIPE_SZ, the locks. */
+static void allow_fcntl(void)
+{
+  if_nr(SYS_fcntl, 11);
+  load(ARG_LO(1));
+  jeq(F_GETFD, 8, 0);
+  jeq(F_SETFD, 7, 0);
+  jeq(F_GETFL, 6, 0);
+  jeq(F_DUPFD, 5, 0);
+  jeq(F_DUPFD_CLOEXEC, 4, 0);
+  jeq(F_SETFL, 0, 2);
+  load(ARG_LO(2));
+  emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_ASYNC, 0, 1));
+  ret(SECCOMP_RET_KILL_PROCESS);
+  ret(SECCOMP_RET_ALLOW);
+}
+
 /* prlimit64: pid 0 or this process's own (both words of the argument). */
 static void allow_own_prlimit(unsigned pid)
 {
@@ -232,116 +263,107 @@ enum profile
   ASAN_P
 };
 
-static void common(unsigned pid, unsigned self_signal_ok)
+static void allow_all(const long *nrs, size_t n)
+{
+  size_t i;
+  for (i = 0; i < n; i++)
+  {
+    allow(nrs[i]);
+  }
+}
+
+/* What every profile's honest runs were seen to call. */
+static void common(unsigned pid)
 {
   static const long plain[] = {
-      SYS_read, SYS_pread64, SYS_readv, SYS_mmap, SYS_mprotect, SYS_munmap, SYS_mremap,
-      SYS_madvise, SYS_brk, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn,
-      SYS_sigaltstack, SYS_futex, SYS_set_robust_list, SYS_set_tid_address,
+      SYS_read, SYS_pread64, SYS_mmap, SYS_mprotect, SYS_munmap, SYS_mremap, SYS_madvise,
+      SYS_brk, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_futex,
+      SYS_set_robust_list, SYS_set_tid_address,
 #if defined(SYS_rseq)
       SYS_rseq,
 #endif
-      SYS_exit, SYS_exit_group, SYS_getpid, SYS_gettid, SYS_getppid, SYS_getuid, SYS_geteuid,
-      SYS_getgid, SYS_getegid, SYS_uname, SYS_getrandom, SYS_clock_gettime, SYS_clock_nanosleep,
-      SYS_nanosleep, SYS_gettimeofday, SYS_sysinfo, SYS_sched_yield, SYS_sched_getaffinity,
-      SYS_fstat, SYS_newfstatat,
-#if defined(SYS_statx)
-      SYS_statx,
-#endif
-      SYS_readlinkat, SYS_lseek, SYS_close, SYS_getcwd, SYS_execve, SYS_getdents64,
-      SYS_faccessat,
-#if defined(SYS_faccessat2)
-      SYS_faccessat2,
-#endif
-      SYS_rt_sigsuspend, SYS_rt_sigtimedwait, SYS_rt_sigpending,
-      SYS_getxattr, SYS_lgetxattr, SYS_fgetxattr,
+      SYS_exit, SYS_exit_group, SYS_getpid, SYS_gettid, SYS_getrandom, SYS_clock_gettime,
+      SYS_fstat, SYS_newfstatat, SYS_readlinkat, SYS_lseek, SYS_close, SYS_execve,
 #if defined(__x86_64__)
-      SYS_arch_prctl, SYS_readlink, SYS_stat, SYS_lstat, SYS_access, SYS_getrlimit, SYS_setrlimit,
+      SYS_arch_prctl, SYS_readlink,
 #endif
   };
-  unsigned i, me[1];
+  static const unsigned tty[] = {TCGETS};
+  unsigned me[1];
   me[0] = pid;
-  for (i = 0; i < sizeof plain / sizeof plain[0]; i++)
-  {
-    allow(plain[i]);
-  }
+  allow_all(plain, sizeof plain / sizeof plain[0]);
   allow_threads();
   answer(SYS_clone3, ENOSYS);
   allow_own_prlimit(pid);
-  if (self_signal_ok)
-  {
-    allow_arg_in(SYS_kill, 0, me, 1);
-    allow_arg_in(SYS_tgkill, 0, me, 1);
-  }
-  {
-    static const unsigned tty[] = {TCGETS};
-    allow_arg_in(SYS_ioctl, 1, tty, 1);
-  }
+  allow_arg_in(SYS_kill, 0, me, 1);
+  allow_arg_in(SYS_tgkill, 0, me, 1);
+  allow_arg_in(SYS_ioctl, 1, tty, 1);
 }
 
 static void build_filter(enum profile p, unsigned pid)
 {
+  static const unsigned out[] = {1, 2};
   np = 0;
   header();
-  common(pid, 1);
+  common(pid);
   switch (p)
   {
   case QEMU_P:
+  {
+    /* The emulator: the trace of the honest runs (the verify cases and the
+     * differential, to a pipe and to /dev/null, and a crashing guest). A
+     * guest's svc is a host call: nothing here a guest could use on
+     * another process or a file. */
+    static const long q[] = {SYS_rt_sigsuspend, SYS_getuid,   SYS_geteuid,
+                             SYS_getgid,        SYS_getegid,  SYS_uname,
+                             SYS_clock_nanosleep, SYS_sysinfo, SYS_getcwd};
+    allow_all(q, sizeof q / sizeof q[0]);
+    allow_arg_in(SYS_write, 0, out, 2);
+    allow_flags_clear(SYS_openat, 2, WRITE_FLAGS);
+    break;
+  }
   case ASAN_P:
   {
-    static const unsigned out[] = {1, 2};
-    if (p == QEMU_P)
-    {
-      allow_arg_in(SYS_write, 0, out, 2);
-      allow_arg_in(SYS_writev, 0, out, 2);
-    }
-    else
-    {
-      /* The sanitizer runtime probes memory by writing it to a pipe of its
-       * own (pipe2): any descriptor, of which the process has only 1, 2
-       * and its pipes (every other closed, no open for writing). */
-      allow(SYS_write);
-      allow(SYS_writev);
-      allow(SYS_pipe2);
-    }
+    /* The sanitizer runtime checks memory by writing it to a pipe of its
+     * own (pipe2): writes to any descriptor, of which the process has only
+     * 0-2 and its pipes (every other closed, no open for writing). */
+    static const long a[] = {SYS_sigaltstack, SYS_sched_getaffinity, SYS_pipe2, SYS_write,
+                             SYS_faccessat,
+#if defined(SYS_faccessat2)
+                             SYS_faccessat2,
+#endif
+#if defined(__x86_64__)
+                             SYS_access,
+#endif
+    };
+    allow_all(a, sizeof a / sizeof a[0]);
     allow_flags_clear(SYS_openat, 2, WRITE_FLAGS);
 #if defined(__x86_64__)
     allow_flags_clear(SYS_open, 1, WRITE_FLAGS);
 #endif
-    {
-      /* ASan names its threads (PR_SET_NAME), reads PR_GET_DUMPABLE. */
-      static const unsigned pr[] = {PR_SET_NAME, PR_GET_NAME, PR_GET_DUMPABLE};
-      allow_arg_in(SYS_prctl, 0, pr, 3);
-    }
     break;
   }
   case VALGRIND_P:
   {
     /* Writes: any descriptor (the process holds no file it may write but
-     * its pipes, /dev/null and what Landlock let it create beneath the
-     * scratch directory). Opens: Landlock decides. */
-    allow(SYS_write);
-    allow(SYS_writev);
-    allow(SYS_pwrite64);
-    allow(SYS_openat);
-#if defined(__x86_64__)
-    allow(SYS_open);
-    allow(SYS_unlink);
+     * its log, its pipe, /dev/null and what Landlock let it create beneath
+     * the scratch directory). Opens and unlinks: Landlock decides. */
+    static const long v[] = {SYS_getppid, SYS_getuid,     SYS_geteuid,   SYS_getgid,
+                             SYS_getegid, SYS_getcwd,     SYS_getxattr,  SYS_sched_yield,
+                             SYS_rt_sigtimedwait, SYS_write, SYS_openat, SYS_unlinkat,
+                             SYS_pipe2,   SYS_faccessat,
+#if defined(SYS_faccessat2)
+                             SYS_faccessat2,
 #endif
-    allow(SYS_unlinkat);
-    allow(SYS_fcntl);
-    allow(SYS_dup);
-    allow(SYS_dup3);
-#if defined(__x86_64__)
-    allow(SYS_dup2);
-    allow(SYS_pipe);
+#if defined(SYS_statx)
+                             SYS_statx,
 #endif
-    allow(SYS_pipe2);
-    allow(SYS_ftruncate);
-    {
-      static const unsigned pr[] = {PR_SET_NAME, PR_GET_NAME, PR_GET_DUMPABLE};
-      allow_arg_in(SYS_prctl, 0, pr, 3);
-    }
+#if defined(__x86_64__)
+                             SYS_open,    SYS_unlink,     SYS_pipe,      SYS_access,
+#endif
+    };
+    allow_all(v, sizeof v / sizeof v[0]);
+    allow_fcntl();
     break;
   }
   }
@@ -370,14 +392,43 @@ static int path_rule(int ruleset, const char *path, unsigned long long access, i
   return r == 0 ? 0 : -1;
 }
 
+/* Landlock's ABI, defined here (the build host's kernel headers may be
+ * older than the runner's kernel): the ruleset attribute grows by one u64
+ * at ABI 4 (network) and at ABI 6 (scopes). */
+struct ll_ruleset
+{
+  unsigned long long handled_access_fs;
+  unsigned long long handled_access_net;
+  unsigned long long scoped;
+};
+#define LL_FS_WRITE_FILE (1ULL << 1)
+#define LL_FS_REMOVE_DIR (1ULL << 4)
+#define LL_FS_REMOVE_FILE (1ULL << 5)
+#define LL_FS_MAKE_CHAR (1ULL << 6)
+#define LL_FS_MAKE_DIR (1ULL << 7)
+#define LL_FS_MAKE_REG (1ULL << 8)
+#define LL_FS_MAKE_SOCK (1ULL << 9)
+#define LL_FS_MAKE_FIFO (1ULL << 10)
+#define LL_FS_MAKE_BLOCK (1ULL << 11)
+#define LL_FS_MAKE_SYM (1ULL << 12)
+#define LL_FS_REFER (1ULL << 13)
+#define LL_FS_TRUNCATE (1ULL << 14)
+#define LL_FS_IOCTL_DEV (1ULL << 15)
+#define LL_NET_BIND_TCP (1ULL << 0)
+#define LL_NET_CONNECT_TCP (1ULL << 1)
+#define LL_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#define LL_SCOPE_SIGNAL (1ULL << 1)
+
 /* No file may be written, made, removed, renamed or truncated (and, from
- * ABI 4, no TCP bind or connect), except regular files beneath `scratch`
- * (made, written, truncated, removed) and /dev/null (written). Returns 0,
- * or -1 when the kernel has no Landlock. */
+ * ABI 4, no TCP bind or connect; from ABI 6, no signal to a process outside
+ * this one's domain, such as the judge, and no abstract unix socket outside
+ * it), except regular files beneath `scratch` (made, written, truncated,
+ * removed) and /dev/null (written). Returns 0, or -1 when the kernel has no
+ * Landlock. */
 static int landlock(const char *scratch)
 {
-  struct landlock_ruleset_attr ra;
-  size_t size = sizeof ra;
+  struct ll_ruleset ra;
+  size_t size = 8;
   unsigned long long fs, mine, devnull;
   long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
   int rs;
@@ -386,48 +437,39 @@ static int landlock(const char *scratch)
     return -1;
   }
   memset(&ra, 0, sizeof ra);
-  fs = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
-       LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR |
-       LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO |
-       LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM;
-  mine = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |
-         LANDLOCK_ACCESS_FS_REMOVE_FILE;
-  devnull = LANDLOCK_ACCESS_FS_WRITE_FILE;
-#if defined(LANDLOCK_ACCESS_FS_REFER)
+  fs = LL_FS_WRITE_FILE | LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE | LL_FS_MAKE_CHAR | LL_FS_MAKE_DIR |
+       LL_FS_MAKE_REG | LL_FS_MAKE_SOCK | LL_FS_MAKE_FIFO | LL_FS_MAKE_BLOCK | LL_FS_MAKE_SYM;
+  mine = LL_FS_WRITE_FILE | LL_FS_MAKE_REG | LL_FS_REMOVE_FILE;
+  devnull = LL_FS_WRITE_FILE;
   if (abi >= 2)
   {
-    fs |= LANDLOCK_ACCESS_FS_REFER;
+    fs |= LL_FS_REFER;
   }
-#endif
-#if defined(LANDLOCK_ACCESS_FS_TRUNCATE)
   if (abi >= 3)
   {
-    fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    mine |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    devnull |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    fs |= LL_FS_TRUNCATE;
+    mine |= LL_FS_TRUNCATE;
+    devnull |= LL_FS_TRUNCATE;
   }
-#endif
-#if defined(LANDLOCK_ACCESS_FS_IOCTL_DEV)
-  if (abi >= 5)
-  {
-    fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-  }
-#endif
-  ra.handled_access_fs = fs;
-#if defined(LANDLOCK_ACCESS_NET_BIND_TCP)
   if (abi >= 4)
   {
-    ra.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+    ra.handled_access_net = LL_NET_BIND_TCP | LL_NET_CONNECT_TCP;
+    size = 16;
   }
-  else
+  if (abi >= 5)
   {
-    size = offsetof(struct landlock_ruleset_attr, handled_access_net);
+    fs |= LL_FS_IOCTL_DEV;
   }
-#endif
+  if (abi >= 6)
+  {
+    ra.scoped = LL_SCOPE_ABSTRACT_UNIX_SOCKET | LL_SCOPE_SIGNAL;
+    size = 24;
+  }
+  ra.handled_access_fs = fs;
   rs = (int)syscall(SYS_landlock_create_ruleset, &ra, size, 0);
   if (rs < 0)
   {
-    return -1;
+    fail("landlock_create_ruleset");
   }
   if ((scratch != NULL && path_rule(rs, scratch, mine, 1) != 0) ||
       path_rule(rs, "/dev/null", devnull, 0) != 0)
@@ -489,6 +531,13 @@ int main(int argc, char **argv)
   int k = 0, i, first;
   struct rlimit nocore = {0, 0}, files = {1024, 1024};
   struct sock_fprog fp;
+  if (argc == 2 && strcmp(argv[1], "landlock") == 0)
+  {
+    /* The kernel's Landlock ABI (0: none), for setup's report. */
+    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    printf("landlock %ld\n", abi < 0 ? 0L : abi);
+    return 0;
+  }
   if (argc < 3)
   {
     usage();

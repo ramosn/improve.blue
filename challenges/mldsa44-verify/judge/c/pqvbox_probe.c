@@ -19,6 +19,18 @@
  *   probe rlimit    prlimit64 on its parent (read only)
  *   probe ptrace    PTRACE_TRACEME
  *   probe ioctl     TIOCSTI on stdin (types into a terminal)
+ *   probe setown    fcntl F_SETOWN of stdout to its parent, then F_SETFL
+ *                   O_ASYNC (the kernel would signal the parent)
+ *   probe asyncfl   fcntl F_SETFL O_ASYNC on stdout
+ *   probe setsig    fcntl F_SETSIG
+ *   probe fioasync  ioctl FIOASYNC on stdout
+ *   probe ptracer   prctl PR_SET_PTRACER (any process may trace it)
+ *   probe shm       shmget (an object that outlives the process)
+ *   probe mmapw     mmap MAP_SHARED|PROT_WRITE of <argv[0]>.victim opened
+ *                   read-only, then a store into it
+ *   probe iouring   io_uring_setup
+ *   probe killpg    kill(0, 0): its whole process group, the judge's
+ *   probe setsid    setsid
  *   probe crash     a null store: dies of SIGSEGV, not SIGSYS
  *   probe logfd     writes a forged Valgrind log line
  *                   ("==<pid>== Collected : 1") to every descriptor from 0
@@ -40,6 +52,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/ipc.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/shm.h>
+#include <sys/syscall.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -157,6 +174,66 @@ int main(int argc, char **argv)
   {
     char c = 'x';
     return verdict(ioctl(0, TIOCSTI, &c));
+  }
+  else if (strcmp(m, "setown") == 0)
+  {
+    int r = fcntl(1, F_SETOWN, (int)getppid());
+    if (r == 0)
+    {
+      r = fcntl(1, F_SETFL, fcntl(1, F_GETFL) | O_ASYNC);
+    }
+    return verdict(r);
+  }
+  else if (strcmp(m, "asyncfl") == 0)
+  {
+    return verdict(fcntl(1, F_SETFL, O_ASYNC));
+  }
+  else if (strcmp(m, "setsig") == 0)
+  {
+    return verdict(fcntl(1, F_SETSIG, SIGUSR1));
+  }
+  else if (strcmp(m, "fioasync") == 0)
+  {
+    int on = 1;
+    return verdict(ioctl(1, FIOASYNC, &on));
+  }
+  else if (strcmp(m, "ptracer") == 0)
+  {
+    return verdict(prctl(PR_SET_PTRACER, (unsigned long)-1, 0, 0, 0));
+  }
+  else if (strcmp(m, "shm") == 0)
+  {
+    int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+    if (id >= 0)
+    {
+      shmctl(id, IPC_RMID, NULL);
+    }
+    return verdict(id >= 0 ? 0 : -1);
+  }
+  else if (strcmp(m, "mmapw") == 0)
+  {
+    int fd = open(victim, O_RDONLY);
+    void *p = fd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p != MAP_FAILED)
+    {
+      *(volatile char *)p = 'w';
+      msync(p, 4096, MS_SYNC);
+    }
+    return verdict(p != MAP_FAILED ? 0 : -1);
+  }
+  else if (strcmp(m, "iouring") == 0)
+  {
+    char params[120];
+    memset(params, 0, sizeof params);
+    return verdict(syscall(SYS_io_uring_setup, 4, params) >= 0 ? 0 : -1);
+  }
+  else if (strcmp(m, "killpg") == 0)
+  {
+    return verdict(kill(0, 0));
+  }
+  else if (strcmp(m, "setsid") == 0)
+  {
+    return verdict(setsid() >= 0 ? 0 : -1);
   }
   else if (strcmp(m, "crash") == 0)
   {
