@@ -38,12 +38,15 @@ pub const SCORED: ckit::guard::Formula = ckit::guard::Formula { children: 5 };
 /// The portable guard's runs.
 pub const PORTABLE: ckit::guard::Formula = ckit::guard::Formula { children: 3 };
 /// The calibration of the protocol's per-case overhead (`ckit::guard::overhead`):
-/// each comparison runs the reference's `empty` path before every block and
-/// after the last, each run this many groups of the comparison's children
-/// (20 children a run for the scored comparison, 12 for the portable); the
-/// overhead is the median of the groups' least child. A single calibration
-/// of 5 children per bench had a within-VM sd of up to 0.1 µs (FIX4-NOTES).
-pub const CALIBRATION_GROUPS: u32 = 4;
+/// each comparison runs the reference's `empty` path before every second
+/// block (`ckit::guard::CALIBRATE_EVERY`) and after the last, each run this
+/// many groups of the comparison's children (30 children a run for the
+/// scored comparison: 7 runs, 42 groups; 18 for the portable: 5 runs, 30
+/// groups); the overhead is the median of the groups' least child. One
+/// calibration of 5 children per bench had a within-VM sd of 74 to 102 ns on
+/// AMD and arm VMs; this one 26 to 35 ns (FIX4-NOTES, run g4c, with four
+/// groups before every block).
+pub const CALIBRATION_GROUPS: u32 = 6;
 /// Blocks of the scored (native-path) comparison, unless CB_PERF_BLOCKS
 /// says otherwise (challenge.toml sets it): 12 gave an A/A sd of 12-17 bips.
 pub const SCORED_BLOCKS: usize = 12;

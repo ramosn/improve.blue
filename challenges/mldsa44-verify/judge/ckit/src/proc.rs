@@ -63,27 +63,14 @@ pub fn run(
     limit: Duration,
 ) -> Result<Out, String> {
     let start = Instant::now();
-    // A file the judge has just written (a timed run's private copy) can be
-    // briefly open for writing in a child another thread is forking (until
-    // that child's exec closes it): its exec then fails with ETXTBSY, a
-    // passing state, so it is tried again a few times.
-    let mut busy = 0;
-    let mut child = loop {
-        match Command::new(cmd)
-            .args(args)
-            .current_dir(dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 50 => {
-                busy += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            r => break r.map_err(|e| format!("cannot start {cmd}: {e}"))?,
-        }
-    };
+    let mut child = Command::new(cmd)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {cmd}: {e}"))?;
     let pid = child.id();
     let mut sin = child.stdin.take().expect("piped stdin");
     let input = stdin.to_vec();

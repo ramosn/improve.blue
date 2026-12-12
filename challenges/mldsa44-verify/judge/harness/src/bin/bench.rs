@@ -282,8 +282,8 @@ fn main() {
     let cpu = timing_cpu();
     // Each comparison calibrates the protocol's per-case cost (two system
     // calls, two context switches) itself, on the same protocol around the
-    // reference runner's empty function, before every block and after the
-    // last (`judge::CALIBRATION_GROUPS`), and takes it off both sides.
+    // reference runner's empty function, before every second block and after
+    // the last (`judge::CALIBRATION_GROUPS`), and takes it off both sides.
     let timed = |b: &[PathBuf], c: &[PathBuf], path: CodePath, blocks, formula| match guard::paired(
         b,
         c,
@@ -344,7 +344,8 @@ fn main() {
          \"portable_us_per_verify\": {pus:.3}, \"reference_portable_us_per_verify\": {rpus:.3}, \
          \"portable_speedup\": {ps:.6}, \"guard\": \"{verdict}\", \
          \"timer\": \"child CPU time (wait4), net of the protocol's per-case overhead\", \
-         \"overhead_us\": {ovh:.4}, \"portable_overhead_us\": {povh:.4}, \
+         \"overhead_us\": {ovh:.4}, \"overhead_se_us\": {ose:.4}, \
+         \"portable_overhead_us\": {povh:.4}, \
          \"overhead_groups\": {og}, \"children\": {k}, \
          \"portable_children\": {pk}, \
          \"cross_block\": {cb}, \"cross_block_all\": {cba}, \
@@ -365,6 +366,7 @@ fn main() {
         ps = portable.speedup,
         k = judge::SCORED.children,
         ovh = scored.overhead_ns / 1000.0,
+        ose = scored.overhead_se_ns / 1000.0,
         povh = portable.overhead_ns / 1000.0,
         og = scored.overhead_groups,
         pk = judge::PORTABLE.children,

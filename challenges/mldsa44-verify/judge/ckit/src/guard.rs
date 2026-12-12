@@ -16,16 +16,6 @@
 //! ratio is median(B runs) / median(C runs); the result
 //! ([`Paired::speedup`]) is the geometric mean of the blocks' ratios.
 //!
-//! Where a run is executed from ([`Copies`]): every timed run of either side
-//! executes its own fresh copy of the runner, a new file in a private
-//! directory the judge makes for the comparison, holding exactly the bytes of
-//! the build output (read once, before the first run). The kernel gives each
-//! new file its own page-cache pages, so the physical placement of the code
-//! (which physically indexed caches see, and which otherwise stays fixed for
-//! as long as the file's pages stay cached, giving one file a lasting offset
-//! against its byte-identical twin) is drawn afresh for every run and
-//! averages out like any other noise.
-//!
 //! Spread: `cross_block`, the largest deviation of a block's ratio from the
 //! geometric mean of its phase's blocks (layout moves a phase's ratio
 //! repeatably by several percent, which is not noise; NaN when a phase has
@@ -35,64 +25,6 @@
 use crate::runner::{self, CodePath, Fail, Timed};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// The private copies a comparison's timed runs execute: a fresh directory
-/// (0700, made by the judge under the system temp dir, removed on drop) and
-/// in it one new file per run, written by the judge from bytes it read from
-/// the build output. Every copy is kept until the comparison ends, so no two
-/// runs share a copy's pages. Nothing of the tree decides where or how a copy
-/// is made; failing to make one is the judge's failure.
-pub struct Copies {
-    dir: PathBuf,
-    made: u64,
-}
-
-impl Copies {
-    pub fn new() -> Result<Copies, Fail> {
-        let dir = crate::launcher::scratch_dir("pqv-timed")
-            .map_err(|e| Fail::Infra(format!("the timed runs' private copies: {e}")))?;
-        Ok(Copies { dir, made: 0 })
-    }
-
-    /// A new file in the directory holding exactly `bytes`, executable by
-    /// this user only, closed before it is returned.
-    pub fn make(&mut self, bytes: &[u8]) -> Result<PathBuf, Fail> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let p = self.dir.join(format!("run-{}", self.made));
-        self.made += 1;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&p)
-            .and_then(|mut f| f.write_all(bytes))
-            .map_err(|e| {
-                Fail::Infra(format!(
-                    "cannot make a private copy of a runner ({}): {e}",
-                    p.display()
-                ))
-            })?;
-        Ok(p)
-    }
-}
-
-impl Drop for Copies {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// The bytes of each runner, read once: what every private copy holds.
-fn runner_bytes(runners: &[PathBuf]) -> Result<Vec<Vec<u8>>, Fail> {
-    runners
-        .iter()
-        .map(|p| {
-            std::fs::read(p)
-                .map_err(|e| Fail::Infra(format!("cannot read the runner {}: {e}", p.display())))
-        })
-        .collect()
-}
 
 pub fn median(v: &[f64]) -> f64 {
     let mut s = v.to_vec();
@@ -140,17 +72,22 @@ pub fn run_value(runs: &[Timed], n: usize) -> f64 {
 
 /// The protocol's per-case cost, from a comparison's calibration runs (the
 /// runner's `empty` path: the same protocol, a judge-owned function that
-/// returns at once; one run before every block and one after the last):
-/// each run's children taken in consecutive groups of `group` (a timed run's
-/// number of children), the [`run_value`] of each group (the estimator of a
-/// timed run: the least child), and the median of those values. NaN with no
-/// group (which [`net`] refuses).
-pub fn overhead(calibration: &[Vec<Timed>], group: usize, n: usize) -> f64 {
+/// returns at once; spread through the comparison, [`paired`]): each run's
+/// children taken in consecutive groups of `group` (a timed run's number of
+/// children), the [`run_value`] of each group (the estimator of a timed run:
+/// the least child), and the median of those values. Returns the median
+/// (NaN with no group, which [`net`] refuses), its standard error estimated
+/// from the groups' spread (1.2533 x 1.4826 x MAD / sqrt(groups); reported
+/// only), and the number of groups.
+pub fn overhead(calibration: &[Vec<Timed>], group: usize, n: usize) -> (f64, f64, usize) {
     let values: Vec<f64> = calibration
         .iter()
         .flat_map(|run| run.chunks(group.max(1)).map(|g| run_value(g, n)))
         .collect();
-    median(&values)
+    let m = median(&values);
+    let mad = median(&values.iter().map(|v| (v - m).abs()).collect::<Vec<_>>());
+    let se = 1.2533 * 1.4826 * mad / (values.len() as f64).sqrt();
+    (m, se, values.len())
 }
 
 /// A raw run value net of the per-case `overhead` (both ns per case); an
@@ -213,8 +150,10 @@ pub struct Paired {
     /// when nothing preempted the children).
     pub max_wall_cpu: f64,
     /// The per-case overhead taken off every run value ([`overhead`]), ns,
-    /// and how many group values it is the median of.
+    /// its estimated standard error, and how many group values it is the
+    /// median of.
     pub overhead_ns: f64,
+    pub overhead_se_ns: f64,
     pub overhead_groups: usize,
 }
 
@@ -293,6 +232,7 @@ pub fn summarise(blocks: &[(usize, Vec<RunStats>, Vec<RunStats>)], phases: usize
         child_spread: median(&every().map(|r| r.spread).collect::<Vec<_>>()),
         max_wall_cpu: every().map(|r| r.wall_cpu).fold(0.0, f64::max),
         overhead_ns: f64::NAN,
+        overhead_se_ns: f64::NAN,
         overhead_groups: 0,
     }
 }
@@ -306,19 +246,22 @@ pub fn mirrored(k: usize, phases: usize) -> bool {
     (k % 2 == 1) != flip
 }
 
+/// A comparison calibrates the per-case overhead before every
+/// `CALIBRATE_EVERY`-th block (block 0 included) and after the last.
+pub const CALIBRATE_EVERY: usize = 2;
+
 /// Times `reference` against `candidate` on `path` over the encoded cases
 /// `bytes`, whose expected answers are `expect` (`names` name them, for
 /// messages): `blocks` mirrored blocks, block k at layout phase k mod
 /// `reference.len()` (each side's runner per phase, the same phase on both
-/// sides), every run pinned to `cpu` and executed from its own fresh private
-/// copy of the runner ([`Copies`]). Each run's value is net of the protocol's
-/// per-case overhead ([`net`]: an overhead not under a run's raw value is the
-/// judge's failure), calibrated within the comparison: a calibration run of
-/// `formula.children x calibration_groups` children on the reference's
-/// phase-0 runner before every block and after the last ([`overhead`]). A
-/// failed run of the candidate, or a wrong answer in it, is the candidate's
-/// failure; any failure or wrong answer of a reference run is Infra, as is
-/// a failed calibration run and a copy the judge cannot read or make.
+/// sides), every run pinned to `cpu`. Each run's value is net of the
+/// protocol's per-case overhead ([`net`]: an overhead not under a run's raw
+/// value is the judge's failure), calibrated within the comparison: a
+/// calibration run of `formula.children x calibration_groups` children on the
+/// reference's phase-0 runner before every [`CALIBRATE_EVERY`]-th block and
+/// after the last ([`overhead`]). A failed run of the candidate, or a wrong
+/// answer in it, is the candidate's failure; any failure or wrong answer of a
+/// reference run is Infra, as is a failed calibration run.
 #[allow(clippy::too_many_arguments)]
 pub fn paired(
     reference: &[PathBuf],
@@ -338,11 +281,8 @@ pub fn paired(
     assert_eq!(expect.len(), names.len(), "a name per case");
     let phases = reference.len();
     let n = expect.len();
-    let (ref_bytes, cand_bytes) = (runner_bytes(reference)?, runner_bytes(candidate)?);
-    let mut copies = Copies::new()?;
-    let run = |copies: &mut Copies, runner: &[u8]| -> Result<Vec<Timed>, Fail> {
-        let exe = copies.make(runner)?;
-        let runs = runner::time(&exe, path, bytes, names, formula.children, cpu, dir, limit)?;
+    let run = |exe: &Path| -> Result<Vec<Timed>, Fail> {
+        let runs = runner::time(exe, path, bytes, names, formula.children, cpu, dir, limit)?;
         match first_wrong(&runs, expect, names) {
             Some(w) => Err(Fail::Candidate(format!(
                 "a timed run answered wrongly: {w}"
@@ -350,12 +290,12 @@ pub fn paired(
             None => Ok(runs),
         }
     };
-    let cal_children = formula.children * calibration_groups.max(1);
-    let mut cal = Vec::with_capacity(blocks + 1);
-    let mut calibrate = |copies: &mut Copies| -> Result<(), Fail> {
-        let exe = copies.make(&ref_bytes[0])?;
+    let group = formula.children.max(1);
+    let cal_children = group * calibration_groups.max(1);
+    let mut cal = Vec::new();
+    let mut calibrate = || -> Result<(), Fail> {
         cal.push(runner::calibrate(
-            &exe,
+            &reference[0],
             bytes,
             names,
             cal_children,
@@ -367,7 +307,9 @@ pub fn paired(
     };
     let mut raw = Vec::with_capacity(blocks);
     for k in 0..blocks {
-        calibrate(&mut copies)?;
+        if k % CALIBRATE_EVERY == 0 {
+            calibrate()?;
+        }
         let p = k % phases;
         let order = if mirrored(k, phases) {
             [true, false, false, true] // CBBC
@@ -377,18 +319,17 @@ pub fn paired(
         let (mut b, mut c) = (Vec::new(), Vec::new());
         for cand in order {
             if cand {
-                c.push(run(&mut copies, &cand_bytes[p])?);
+                c.push(run(&candidate[p])?);
             } else {
-                b.push(run(&mut copies, &ref_bytes[p]).map_err(|e| {
+                b.push(run(&reference[p]).map_err(|e| {
                     Fail::Infra(format!("the reference's timing run: {}", e.text()))
                 })?);
             }
         }
         raw.push((p, b, c));
     }
-    calibrate(&mut copies)?;
-    let groups = cal_children / formula.children.max(1);
-    let o = overhead(&cal, formula.children.max(1) as usize, n);
+    calibrate()?;
+    let (o, se, groups) = overhead(&cal, group as usize, n);
     let stats = |runs: &[Vec<Timed>]| -> Result<Vec<RunStats>, Fail> {
         runs.iter()
             .map(|r| RunStats::of(r, n, o).map_err(Fail::Infra))
@@ -399,8 +340,7 @@ pub fn paired(
         .map(|(p, b, c)| Ok((*p, stats(b)?, stats(c)?)))
         .collect::<Result<Vec<_>, Fail>>()?;
     let mut s = summarise(&out, phases);
-    s.overhead_ns = o;
-    s.overhead_groups = cal.len() * groups as usize;
+    (s.overhead_ns, s.overhead_se_ns, s.overhead_groups) = (o, se, groups);
     Ok(s)
 }
 
@@ -481,17 +421,19 @@ mod tests {
         // Calibration: per group of a timed run's size (here 2 children), the
         // least child per case; the median of the groups.
         let cal = vec![t(12), t(10), t(14)];
-        assert_eq!(overhead(std::slice::from_ref(&cal), 3, 2), 5.0);
+        assert_eq!(overhead(std::slice::from_ref(&cal), 3, 2).0, 5.0);
         // Groups [12, 10], [14] and [8, 30], [6]: values 5, 7, 4, 3; median 4.5.
         let runs = vec![cal.clone(), vec![t(8), t(30), t(6)]];
-        assert_eq!(overhead(&runs, 2, 2), 4.5);
+        assert_eq!(overhead(&runs, 2, 2).0, 4.5);
         // One run far off moves a median of many groups little: 13 runs of
         // four groups at 5, one at 50.
         let mut many = vec![vec![t(10); 8]; 13];
         many[0] = vec![t(100); 8];
-        assert_eq!(overhead(&many, 2, 2), 5.0);
+        let (m, se, k) = overhead(&many, 2, 2);
+        assert_eq!((m, k), (5.0, 52));
+        assert_eq!(se, 0.0, "all but 4 of 52 groups agree: no spread");
         assert!(
-            overhead(&[], 2, 2).is_nan(),
+            overhead(&[], 2, 2).0.is_nan(),
             "no calibration: refused by net"
         );
         let o = 5.0;
@@ -530,6 +472,7 @@ mod tests {
             child_spread: 0.0,
             max_wall_cpu: 1.0,
             overhead_ns: 0.0,
+            overhead_se_ns: 0.0,
             overhead_groups: 0,
         }
     }
@@ -615,85 +558,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_timed_run_executes_its_own_private_copy() {
-        use std::os::unix::fs::PermissionsExt;
-        let mut c = Copies::new().unwrap();
-        let dir = c.dir.clone();
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        let bytes = b"\x7fELF and the rest".to_vec();
-        let (a, b) = (c.make(&bytes).unwrap(), c.make(&bytes).unwrap());
-        assert_ne!(a, b);
-        assert!(a.starts_with(&dir) && b.starts_with(&dir));
-        assert_eq!(std::fs::read(&a).unwrap(), bytes);
-        assert_eq!(std::fs::read(&b).unwrap(), bytes);
-        // Distinct files, not links to one.
-        use std::os::unix::fs::MetadataExt;
-        assert_ne!(
-            std::fs::metadata(&a).unwrap().ino(),
-            std::fs::metadata(&b).unwrap().ino()
-        );
-        assert_eq!(
-            std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        drop(c);
-        assert!(!dir.exists(), "removed with the comparison");
-
-        // paired runs the copies, never the build output's path: this runner
-        // fails unless it runs from a private copy.
-        use crate::runner::tests::fake_script;
-        let exe = vec![fake_script(
-            "guard-copy",
-            "case \"$0\" in */pqv-timed-*/run-*) ;; *) exit 70 ;; esac\n\
-             [ \"$1\" = empty ] && { printf 'sandbox\\nrun 2 2 0 0\\n'; exit 0; }\n\
-             printf 'sandbox\\nrun 10 11 1 0\\n'\n",
-        )];
-        let names = vec!["x".to_string(), "y".to_string()];
-        let f = Formula { children: 1 };
-        let d = std::env::temp_dir();
-        let t = Duration::from_secs(20);
-        let r = paired(
-            &exe,
-            &exe,
-            CodePath::Native,
-            b"",
-            &[1, 0],
-            &names,
-            2,
-            f,
-            1,
-            0,
-            &d,
-            t,
-        );
-        assert_eq!(r.unwrap().speedup, 1.0);
-        // A runner the judge cannot read: its own failure, on either side.
-        let gone = vec![d.join("pqv-no-such-runner")];
-        for (b, c) in [(&gone, &exe), (&exe, &gone)] {
-            match paired(
-                b,
-                c,
-                CodePath::Native,
-                b"",
-                &[1, 0],
-                &names,
-                2,
-                f,
-                1,
-                0,
-                &d,
-                t,
-            ) {
-                Err(Fail::Infra(e)) => assert!(e.contains("cannot read the runner"), "{e}"),
-                other => panic!("{other:?}"),
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn failed_or_wrong_runs() {
@@ -753,9 +617,9 @@ mod tests {
             "min(10, 12) / 2 cases, less 1 / 2 cases"
         );
         assert!((r.max_wall_cpu - 1.1).abs() < 1e-12);
-        // Three calibration runs (before each of 2 blocks, after the last) of
-        // 2 x 3 children: 9 groups.
-        assert_eq!((r.overhead_ns, r.overhead_groups), (0.5, 9));
+        // Two calibration runs (before block 0, after the last) of 2 x 3
+        // children: 6 groups.
+        assert_eq!((r.overhead_ns, r.overhead_groups), (0.5, 6));
         // With an overhead of 2 ns a case (4 ns per child over 2 cases): 5 - 2.
         let cal4 = runner(
             "guard-cal4",
