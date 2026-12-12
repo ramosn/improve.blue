@@ -46,10 +46,11 @@ impl Profile {
     }
 }
 
-/// A fresh private (0700) directory under the system temp dir, for one
-/// Valgrind run: made with a name no other process could have taken first
-/// (create, not create-or-reuse).
-fn scratch_dir() -> Result<PathBuf, String> {
+/// A fresh private (0700) directory under the system temp dir (one Valgrind
+/// run's; the timed runs' private copies of the runners, [`crate::guard`]):
+/// made with a name no other process could have taken first (create, not
+/// create-or-reuse), `<prefix>-<pid>-<nanos>-<k>`.
+pub(crate) fn scratch_dir(prefix: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static K: AtomicU64 = AtomicU64::new(0);
@@ -59,7 +60,7 @@ fn scratch_dir() -> Result<PathBuf, String> {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let d = std::env::temp_dir().join(format!(
-            "pqvbox-{}-{nanos}-{}",
+            "{prefix}-{}-{nanos}-{}",
             std::process::id(),
             K.fetch_add(1, Ordering::Relaxed)
         ));
@@ -92,7 +93,7 @@ pub fn run(
         )));
     }
     let scratch = match p {
-        Profile::Valgrind => Some(scratch_dir().map_err(Fail::Infra)?),
+        Profile::Valgrind => Some(scratch_dir("pqvbox").map_err(Fail::Infra)?),
         _ => None,
     };
     let s = scratch.as_ref().map(|d| d.display().to_string());
@@ -118,8 +119,8 @@ mod tests {
             [Profile::Qemu, Profile::Valgrind, Profile::Asan].map(Profile::word),
             ["qemu", "valgrind", "asan"]
         );
-        let a = scratch_dir().unwrap();
-        let b = scratch_dir().unwrap();
+        let a = scratch_dir("pqvbox").unwrap();
+        let b = scratch_dir("pqvbox").unwrap();
         assert_ne!(a, b);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(

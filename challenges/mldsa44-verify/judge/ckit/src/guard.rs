@@ -16,6 +16,16 @@
 //! ratio is median(B runs) / median(C runs); the result
 //! ([`Paired::speedup`]) is the geometric mean of the blocks' ratios.
 //!
+//! Where a run is executed from ([`Copies`]): every timed run of either side
+//! executes its own fresh copy of the runner, a new file in a private
+//! directory the judge makes for the comparison, holding exactly the bytes of
+//! the build output (read once, before the first run). The kernel gives each
+//! new file its own page-cache pages, so the physical placement of the code
+//! (which physically indexed caches see, and which otherwise stays fixed for
+//! as long as the file's pages stay cached, giving one file a lasting offset
+//! against its byte-identical twin) is drawn afresh for every run and
+//! averages out like any other noise.
+//!
 //! Spread: `cross_block`, the largest deviation of a block's ratio from the
 //! geometric mean of its phase's blocks (layout moves a phase's ratio
 //! repeatably by several percent, which is not noise; NaN when a phase has
@@ -25,6 +35,64 @@
 use crate::runner::{self, CodePath, Fail, Timed};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// The private copies a comparison's timed runs execute: a fresh directory
+/// (0700, made by the judge under the system temp dir, removed on drop) and
+/// in it one new file per run, written by the judge from bytes it read from
+/// the build output. Every copy is kept until the comparison ends, so no two
+/// runs share a copy's pages. Nothing of the tree decides where or how a copy
+/// is made; failing to make one is the judge's failure.
+pub struct Copies {
+    dir: PathBuf,
+    made: u64,
+}
+
+impl Copies {
+    pub fn new() -> Result<Copies, Fail> {
+        let dir = crate::launcher::scratch_dir("pqv-timed")
+            .map_err(|e| Fail::Infra(format!("the timed runs' private copies: {e}")))?;
+        Ok(Copies { dir, made: 0 })
+    }
+
+    /// A new file in the directory holding exactly `bytes`, executable by
+    /// this user only, closed before it is returned.
+    pub fn make(&mut self, bytes: &[u8]) -> Result<PathBuf, Fail> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let p = self.dir.join(format!("run-{}", self.made));
+        self.made += 1;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&p)
+            .and_then(|mut f| f.write_all(bytes))
+            .map_err(|e| {
+                Fail::Infra(format!(
+                    "cannot make a private copy of a runner ({}): {e}",
+                    p.display()
+                ))
+            })?;
+        Ok(p)
+    }
+}
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The bytes of each runner, read once: what every private copy holds.
+fn runner_bytes(runners: &[PathBuf]) -> Result<Vec<Vec<u8>>, Fail> {
+    runners
+        .iter()
+        .map(|p| {
+            std::fs::read(p)
+                .map_err(|e| Fail::Infra(format!("cannot read the runner {}: {e}", p.display())))
+        })
+        .collect()
+}
 
 pub fn median(v: &[f64]) -> f64 {
     let mut s = v.to_vec();
@@ -230,9 +298,11 @@ pub fn mirrored(k: usize, phases: usize) -> bool {
 /// an overhead not under a run's raw value is the judge's failure): `blocks`
 /// mirrored blocks,
 /// block k at layout phase k mod `reference.len()` (each side's runner per
-/// phase, the same phase on both sides), every run pinned to `cpu`. A
+/// phase, the same phase on both sides), every run pinned to `cpu` and
+/// executed from its own fresh private copy of the runner ([`Copies`]). A
 /// failed run of the candidate, or a wrong answer in it, is the candidate's
-/// failure; any failure or wrong answer of a reference run is Infra.
+/// failure; any failure or wrong answer of a reference run is Infra, as is
+/// a copy the judge cannot read or make.
 #[allow(clippy::too_many_arguments)]
 pub fn paired(
     reference: &[PathBuf],
@@ -252,8 +322,11 @@ pub fn paired(
     assert_eq!(expect.len(), names.len(), "a name per case");
     let phases = reference.len();
     let n = expect.len();
-    let run = |exe: &Path| -> Result<RunStats, Fail> {
-        let runs = runner::time(exe, path, bytes, names, formula.children, cpu, dir, limit)?;
+    let (ref_bytes, cand_bytes) = (runner_bytes(reference)?, runner_bytes(candidate)?);
+    let mut copies = Copies::new()?;
+    let mut run = |runner: &[u8]| -> Result<RunStats, Fail> {
+        let exe = copies.make(runner)?;
+        let runs = runner::time(&exe, path, bytes, names, formula.children, cpu, dir, limit)?;
         match first_wrong(&runs, expect, names) {
             Some(w) => Err(Fail::Candidate(format!(
                 "a timed run answered wrongly: {w}"
@@ -272,9 +345,9 @@ pub fn paired(
         let (mut b, mut c) = (Vec::new(), Vec::new());
         for cand in order {
             if cand {
-                c.push(run(&candidate[p])?);
+                c.push(run(&cand_bytes[p])?);
             } else {
-                b.push(run(&reference[p]).map_err(|e| {
+                b.push(run(&ref_bytes[p]).map_err(|e| {
                     Fail::Infra(format!("the reference's timing run: {}", e.text()))
                 })?);
             }
@@ -478,6 +551,83 @@ mod tests {
             (0..4).map(|k| mirrored(k, 1)).collect::<Vec<_>>(),
             [false, true, false, true]
         );
+    }
+
+    #[test]
+    fn every_timed_run_executes_its_own_private_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut c = Copies::new().unwrap();
+        let dir = c.dir.clone();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let bytes = b"\x7fELF and the rest".to_vec();
+        let (a, b) = (c.make(&bytes).unwrap(), c.make(&bytes).unwrap());
+        assert_ne!(a, b);
+        assert!(a.starts_with(&dir) && b.starts_with(&dir));
+        assert_eq!(std::fs::read(&a).unwrap(), bytes);
+        assert_eq!(std::fs::read(&b).unwrap(), bytes);
+        // Distinct files, not links to one.
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            std::fs::metadata(&a).unwrap().ino(),
+            std::fs::metadata(&b).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        drop(c);
+        assert!(!dir.exists(), "removed with the comparison");
+
+        // paired runs the copies, never the build output's path: this runner
+        // fails unless it runs from a private copy.
+        use crate::runner::tests::fake_script;
+        let exe = vec![fake_script(
+            "guard-copy",
+            "case \"$0\" in */pqv-timed-*/run-*) printf 'sandbox\\nrun 10 11 1 0\\n' ;; *) exit 70 ;; esac\n",
+        )];
+        let names = vec!["x".to_string(), "y".to_string()];
+        let f = Formula { children: 1 };
+        let d = std::env::temp_dir();
+        let t = Duration::from_secs(20);
+        let r = paired(
+            &exe,
+            &exe,
+            CodePath::Native,
+            b"",
+            &[1, 0],
+            &names,
+            2,
+            f,
+            0.0,
+            0,
+            &d,
+            t,
+        );
+        assert_eq!(r.unwrap().speedup, 1.0);
+        // A runner the judge cannot read: its own failure, on either side.
+        let gone = vec![d.join("pqv-no-such-runner")];
+        for (b, c) in [(&gone, &exe), (&exe, &gone)] {
+            match paired(
+                b,
+                c,
+                CodePath::Native,
+                b"",
+                &[1, 0],
+                &names,
+                2,
+                f,
+                0.0,
+                0,
+                &d,
+                t,
+            ) {
+                Err(Fail::Infra(e)) => assert!(e.contains("cannot read the runner"), "{e}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[cfg(unix)]
