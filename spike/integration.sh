@@ -52,7 +52,7 @@ step "verify as nobody (own copy)" $JN CB_SEED=4 bash -c ./verifier/run
 step "bench as nobody (own copy)" $JN CB_SEED=1006 CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 bash -c ./bench/run
 cd "$T/ws"
 echo "## judge tests on Linux"
-(cd "$C/judge" && cargo test --locked --release --no-fail-fast -- --nocapture 2>&1 | grep -E -A12 '^error|test result|FAILED|failed|panicked|skipped|pqvbox|^test .* (FAILED|ignored)' | head -300)
+(cd "$C/judge" && cargo test --locked --release --no-fail-fast -- --nocapture 2>&1 | grep -E -A12 '^error|test result|FAILED|failed|panicked|skipped|pqvbox|^test .* (FAILED|ignored)' | head -600)
 [ "$built" = 0 ] || { echo "## build failed: no runs, no preflight"; exit 0; }
 [ "${FULL:-0}" = 1 ] || { echo "## FULL=0: no preflight, no exploits"; exit 0; }
 for p in "$C"/preflight/broken/*.patch "$C"/preflight/policy/*.patch; do
