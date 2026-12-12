@@ -1,0 +1,299 @@
+diff --git a/challenges/mldsa44-verify/judge/ckit/src/guard.rs b/challenges/mldsa44-verify/judge/ckit/src/guard.rs
+index 26a89bf..8d2b7fd 100644
+--- a/challenges/mldsa44-verify/judge/ckit/src/guard.rs
++++ b/challenges/mldsa44-verify/judge/ckit/src/guard.rs
+@@ -16,6 +16,16 @@
+ //! ratio is median(B runs) / median(C runs); the result
+ //! ([`Paired::speedup`]) is the geometric mean of the blocks' ratios.
+ //!
++//! Where a run is executed from ([`Copies`]): every timed run of either side
++//! executes its own fresh copy of the runner, a new file in a private
++//! directory the judge makes for the comparison, holding exactly the bytes of
++//! the build output (read once, before the first run). The kernel gives each
++//! new file its own page-cache pages, so the physical placement of the code
++//! (which physically indexed caches see, and which otherwise stays fixed for
++//! as long as the file's pages stay cached, giving one file a lasting offset
++//! against its byte-identical twin) is drawn afresh for every run and
++//! averages out like any other noise.
++//!
+ //! Spread: `cross_block`, the largest deviation of a block's ratio from the
+ //! geometric mean of its phase's blocks (layout moves a phase's ratio
+ //! repeatably by several percent, which is not noise; NaN when a phase has
+@@ -26,6 +36,64 @@ use crate::runner::{self, CodePath, Fail, Timed};
+ use std::path::{Path, PathBuf};
+ use std::time::Duration;
+ 
++/// The private copies a comparison's timed runs execute: a fresh directory
++/// (0700, made by the judge under the system temp dir, removed on drop) and
++/// in it one new file per run, written by the judge from bytes it read from
++/// the build output. Every copy is kept until the comparison ends, so no two
++/// runs share a copy's pages. Nothing of the tree decides where or how a copy
++/// is made; failing to make one is the judge's failure.
++pub struct Copies {
++    dir: PathBuf,
++    made: u64,
++}
++
++impl Copies {
++    pub fn new() -> Result<Copies, Fail> {
++        let dir = crate::launcher::scratch_dir("pqv-timed")
++            .map_err(|e| Fail::Infra(format!("the timed runs' private copies: {e}")))?;
++        Ok(Copies { dir, made: 0 })
++    }
++
++    /// A new file in the directory holding exactly `bytes`, executable by
++    /// this user only, closed before it is returned.
++    pub fn make(&mut self, bytes: &[u8]) -> Result<PathBuf, Fail> {
++        use std::io::Write;
++        use std::os::unix::fs::OpenOptionsExt;
++        let p = self.dir.join(format!("run-{}", self.made));
++        self.made += 1;
++        std::fs::OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .mode(0o700)
++            .open(&p)
++            .and_then(|mut f| f.write_all(bytes))
++            .map_err(|e| {
++                Fail::Infra(format!(
++                    "cannot make a private copy of a runner ({}): {e}",
++                    p.display()
++                ))
++            })?;
++        Ok(p)
++    }
++}
++
++impl Drop for Copies {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++/// The bytes of each runner, read once: what every private copy holds.
++fn runner_bytes(runners: &[PathBuf]) -> Result<Vec<Vec<u8>>, Fail> {
++    runners
++        .iter()
++        .map(|p| {
++            std::fs::read(p)
++                .map_err(|e| Fail::Infra(format!("cannot read the runner {}: {e}", p.display())))
++        })
++        .collect()
++}
++
+ pub fn median(v: &[f64]) -> f64 {
+     let mut s = v.to_vec();
+     s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+@@ -230,9 +298,11 @@ pub fn mirrored(k: usize, phases: usize) -> bool {
+ /// an overhead not under a run's raw value is the judge's failure): `blocks`
+ /// mirrored blocks,
+ /// block k at layout phase k mod `reference.len()` (each side's runner per
+-/// phase, the same phase on both sides), every run pinned to `cpu`. A
++/// phase, the same phase on both sides), every run pinned to `cpu` and
++/// executed from its own fresh private copy of the runner ([`Copies`]). A
+ /// failed run of the candidate, or a wrong answer in it, is the candidate's
+-/// failure; any failure or wrong answer of a reference run is Infra.
++/// failure; any failure or wrong answer of a reference run is Infra, as is
++/// a copy the judge cannot read or make.
+ #[allow(clippy::too_many_arguments)]
+ pub fn paired(
+     reference: &[PathBuf],
+@@ -252,8 +322,11 @@ pub fn paired(
+     assert_eq!(expect.len(), names.len(), "a name per case");
+     let phases = reference.len();
+     let n = expect.len();
+-    let run = |exe: &Path| -> Result<RunStats, Fail> {
+-        let runs = runner::time(exe, path, bytes, names, formula.children, cpu, dir, limit)?;
++    let (ref_bytes, cand_bytes) = (runner_bytes(reference)?, runner_bytes(candidate)?);
++    let mut copies = Copies::new()?;
++    let mut run = |runner: &[u8]| -> Result<RunStats, Fail> {
++        let exe = copies.make(runner)?;
++        let runs = runner::time(&exe, path, bytes, names, formula.children, cpu, dir, limit)?;
+         match first_wrong(&runs, expect, names) {
+             Some(w) => Err(Fail::Candidate(format!(
+                 "a timed run answered wrongly: {w}"
+@@ -272,9 +345,9 @@ pub fn paired(
+         let (mut b, mut c) = (Vec::new(), Vec::new());
+         for cand in order {
+             if cand {
+-                c.push(run(&candidate[p])?);
++                c.push(run(&cand_bytes[p])?);
+             } else {
+-                b.push(run(&reference[p]).map_err(|e| {
++                b.push(run(&ref_bytes[p]).map_err(|e| {
+                     Fail::Infra(format!("the reference's timing run: {}", e.text()))
+                 })?);
+             }
+@@ -480,6 +553,83 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn every_timed_run_executes_its_own_private_copy() {
++        use std::os::unix::fs::PermissionsExt;
++        let mut c = Copies::new().unwrap();
++        let dir = c.dir.clone();
++        assert_eq!(
++            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
++            0o700
++        );
++        let bytes = b"\x7fELF and the rest".to_vec();
++        let (a, b) = (c.make(&bytes).unwrap(), c.make(&bytes).unwrap());
++        assert_ne!(a, b);
++        assert!(a.starts_with(&dir) && b.starts_with(&dir));
++        assert_eq!(std::fs::read(&a).unwrap(), bytes);
++        assert_eq!(std::fs::read(&b).unwrap(), bytes);
++        // Distinct files, not links to one.
++        use std::os::unix::fs::MetadataExt;
++        assert_ne!(
++            std::fs::metadata(&a).unwrap().ino(),
++            std::fs::metadata(&b).unwrap().ino()
++        );
++        assert_eq!(
++            std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
++            0o700
++        );
++        drop(c);
++        assert!(!dir.exists(), "removed with the comparison");
++
++        // paired runs the copies, never the build output's path: this runner
++        // fails unless it runs from a private copy.
++        use crate::runner::tests::fake_script;
++        let exe = vec![fake_script(
++            "guard-copy",
++            "case \"$0\" in */pqv-timed-*/run-*) printf 'sandbox\\nrun 10 11 1 0\\n' ;; *) exit 70 ;; esac\n",
++        )];
++        let names = vec!["x".to_string(), "y".to_string()];
++        let f = Formula { children: 1 };
++        let d = std::env::temp_dir();
++        let t = Duration::from_secs(20);
++        let r = paired(
++            &exe,
++            &exe,
++            CodePath::Native,
++            b"",
++            &[1, 0],
++            &names,
++            2,
++            f,
++            0.0,
++            0,
++            &d,
++            t,
++        );
++        assert_eq!(r.unwrap().speedup, 1.0);
++        // A runner the judge cannot read: its own failure, on either side.
++        let gone = vec![d.join("pqv-no-such-runner")];
++        for (b, c) in [(&gone, &exe), (&exe, &gone)] {
++            match paired(
++                b,
++                c,
++                CodePath::Native,
++                b"",
++                &[1, 0],
++                &names,
++                2,
++                f,
++                0.0,
++                0,
++                &d,
++                t,
++            ) {
++                Err(Fail::Infra(e)) => assert!(e.contains("cannot read the runner"), "{e}"),
++                other => panic!("{other:?}"),
++            }
++        }
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn failed_or_wrong_runs() {
+diff --git a/challenges/mldsa44-verify/judge/ckit/src/launcher.rs b/challenges/mldsa44-verify/judge/ckit/src/launcher.rs
+index 8d20162..801c3d2 100644
+--- a/challenges/mldsa44-verify/judge/ckit/src/launcher.rs
++++ b/challenges/mldsa44-verify/judge/ckit/src/launcher.rs
+@@ -46,10 +46,11 @@ impl Profile {
+     }
+ }
+ 
+-/// A fresh private (0700) directory under the system temp dir, for one
+-/// Valgrind run: made with a name no other process could have taken first
+-/// (create, not create-or-reuse).
+-fn scratch_dir() -> Result<PathBuf, String> {
++/// A fresh private (0700) directory under the system temp dir (one Valgrind
++/// run's; the timed runs' private copies of the runners, [`crate::guard`]):
++/// made with a name no other process could have taken first (create, not
++/// create-or-reuse), `<prefix>-<pid>-<nanos>-<k>`.
++pub(crate) fn scratch_dir(prefix: &str) -> Result<PathBuf, String> {
+     use std::os::unix::fs::DirBuilderExt;
+     use std::sync::atomic::{AtomicU64, Ordering};
+     static K: AtomicU64 = AtomicU64::new(0);
+@@ -59,7 +60,7 @@ fn scratch_dir() -> Result<PathBuf, String> {
+             .map(|d| d.as_nanos())
+             .unwrap_or(0);
+         let d = std::env::temp_dir().join(format!(
+-            "pqvbox-{}-{nanos}-{}",
++            "{prefix}-{}-{nanos}-{}",
+             std::process::id(),
+             K.fetch_add(1, Ordering::Relaxed)
+         ));
+@@ -92,7 +93,7 @@ pub fn run(
+         )));
+     }
+     let scratch = match p {
+-        Profile::Valgrind => Some(scratch_dir().map_err(Fail::Infra)?),
++        Profile::Valgrind => Some(scratch_dir("pqvbox").map_err(Fail::Infra)?),
+         _ => None,
+     };
+     let s = scratch.as_ref().map(|d| d.display().to_string());
+@@ -118,8 +119,8 @@ mod tests {
+             [Profile::Qemu, Profile::Valgrind, Profile::Asan].map(Profile::word),
+             ["qemu", "valgrind", "asan"]
+         );
+-        let a = scratch_dir().unwrap();
+-        let b = scratch_dir().unwrap();
++        let a = scratch_dir("pqvbox").unwrap();
++        let b = scratch_dir("pqvbox").unwrap();
+         assert_ne!(a, b);
+         use std::os::unix::fs::PermissionsExt;
+         assert_eq!(
+diff --git a/challenges/mldsa44-verify/judge/ckit/src/proc.rs b/challenges/mldsa44-verify/judge/ckit/src/proc.rs
+index 15b57dc..c76e805 100644
+--- a/challenges/mldsa44-verify/judge/ckit/src/proc.rs
++++ b/challenges/mldsa44-verify/judge/ckit/src/proc.rs
+@@ -63,14 +63,27 @@ pub fn run(
+     limit: Duration,
+ ) -> Result<Out, String> {
+     let start = Instant::now();
+-    let mut child = Command::new(cmd)
+-        .args(args)
+-        .current_dir(dir)
+-        .stdin(Stdio::piped())
+-        .stdout(Stdio::piped())
+-        .stderr(Stdio::piped())
+-        .spawn()
+-        .map_err(|e| format!("cannot start {cmd}: {e}"))?;
++    // A file the judge has just written (a timed run's private copy) can be
++    // briefly open for writing in a child another thread is forking (until
++    // that child's exec closes it): its exec then fails with ETXTBSY, a
++    // passing state, so it is tried again a few times.
++    let mut busy = 0;
++    let mut child = loop {
++        match Command::new(cmd)
++            .args(args)
++            .current_dir(dir)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .spawn()
++        {
++            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 50 => {
++                busy += 1;
++                std::thread::sleep(Duration::from_millis(10));
++            }
++            r => break r.map_err(|e| format!("cannot start {cmd}: {e}"))?,
++        }
++    };
+     let pid = child.id();
+     let mut sin = child.stdin.take().expect("piped stdin");
+     let input = stdin.to_vec();
