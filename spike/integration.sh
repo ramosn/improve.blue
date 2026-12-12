@@ -37,6 +37,11 @@ for s in $(seq 1000 $((1000+${NB:-5}-1))); do step "bench seed $s" env CB_SEED=$
 J="sudo -u nobody env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp"
 step "verify as nobody" $J CB_SEED=3 bash -c ./verifier/run
 step "bench as nobody" $J CB_SEED=1005 CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 bash -c ./bench/run
+echo "## diag: memcheck as nobody in the shared ws, under strace"
+judge/bin/cases --raw verify 1 | head -c $((3764*8)) > /tmp/c8; chmod 644 /tmp/c8
+sudo -u nobody env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp bash -c 'd=$(mktemp -d); strace -f -o /tmp/nb.st judge/bin/pqvbox valgrind "$d" --tool=memcheck --error-exitcode=99 -q judge/bin/ref/gcc portable check < /tmp/c8 > /tmp/nb.out 2> /tmp/nb.err; echo "exit $?"; ls -la "$d"; tail -c 600 /tmp/nb.err'
+grep -E "SIGSYS|killed|\+\+\+" /tmp/nb.st | head; tail -25 /tmp/nb.st | cut -c1-200
+id nobody; ls -la /tmp | head -20
 echo "## the whole cycle as nobody, in a copy nobody owns (cache: the runner user's, read-only)"
 sudo chmod o+rx "$HOME" "$HOME/.cargo" "$HOME/.rustup" 2>/dev/null; sudo chmod -R o+rX "$HOME/.cache/cb-pqv-judge" 2>/dev/null
 sudo cp -R "$T/ws" "$T/wsn"; sudo chown -R nobody "$T/wsn"; cd "$T/wsn"
