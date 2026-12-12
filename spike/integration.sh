@@ -34,13 +34,21 @@ if [ "${PLACE:-0}" = 1 ]; then
   sudo python3 -I "$PWD0/spike/pfn.py" /tmp/pl/c/c0 /tmp/pl/c/c1 /tmp/pl/c/g0 /tmp/pl/c/g1 /tmp/pl/f/k0 /tmp/pl/f/g0 judge/bin/ref/gcc .bin/gcc judge/bin/ref/gcc-48 .bin/gcc-48 2>&1
 fi
 if [ "${MEAS:-0}" = 1 ]; then
-  # Before/after on this VM: judge/bin/bench-old is the bench without fix4 (the patch reversed).
-  mkdir -p /tmp/oldj; cp -R "$C/judge" /tmp/oldj/judge; (cd /tmp/oldj && patch -s -R -p3 < "$PWD0/spike/fix4.patch") && \
-    (cd /tmp/oldj/judge && cargo build -q --locked --release --bin bench --target-dir /tmp/oldtarget 2>&1 | tail -3) && cp /tmp/oldtarget/release/bench judge/bin/bench-old
-  grep -c "Copies" /tmp/oldj/judge/ckit/src/guard.rs "$C/judge/ckit/src/guard.rs"
+  # Before/after on this VM: judge/bin/bench-old is the judge at 9b1dd04 (fix4.patch reversed, built in a
+  # copy of the whole challenge directory).
+  mkdir -p /tmp/oldc; cp -R "$C/." /tmp/oldc/; (cd /tmp/oldc && patch -s -R -p3 < "$PWD0/spike/fix4.patch") && \
+    (cd /tmp/oldc/judge && cargo build -q --locked --release --bin bench --target-dir /tmp/oldtarget 2>&1 | grep -E "^error" -A12 | head -40) ; cp /tmp/oldtarget/release/bench judge/bin/bench-old
+  grep -c "Copies\|CALIBRATION_GROUPS" /tmp/oldc/judge/ckit/src/guard.rs /tmp/oldc/judge/harness/src/judge.rs "$C/judge/ckit/src/guard.rs" "$C/judge/harness/src/judge.rs"
+  # Non-A/A: the reference's scored runners replaced by its portable-only build (the reference becomes the
+  # slower side; the candidate's native path is unchanged): speedup about 2.5 on x86_64, 1.3 on arm.
+  cp -R "$T/ws" "$T/wsx"; for r in gcc gcc-16 gcc-32 gcc-48; do cp "$T/wsx/judge/bin/ref/gcc-portable" "$T/wsx/judge/bin/ref/$r"; done
   for s in $(seq 1000 $((1000+${NB:-5}-1))); do
-    step "bench-old seed $s" env CB_SEED=$s CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 ./judge/bin/bench-old
-    step "bench seed $s" env CB_SEED=$s CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 ./bench/run
+    cd "$T/ws"
+    step "bench-old aa seed $s" env CB_SEED=$s CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 ./judge/bin/bench-old
+    step "bench aa seed $s" env CB_SEED=$s CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 ./bench/run
+    cd "$T/wsx"
+    step "bench-old x seed $s" env CB_SEED=$s CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 "$T/ws/judge/bin/bench-old"
+    step "bench x seed $s" env CB_SEED=$s CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 ./bench/run
   done
   echo "## MEAS=1: measurements only"; exit 0
 fi
