@@ -280,22 +280,10 @@ fn main() {
 
     // Timing: nothing else of the judge runs meanwhile.
     let cpu = timing_cpu();
-    // The protocol's per-case cost (two system calls, two context switches):
-    // the same protocol around the reference runner's empty function,
-    // `judge::SCORED.children` children, their least CPU time per case. Taken
-    // off both sides of both comparisons.
-    let overhead_ns = match runner::calibrate(
-        &reference[0],
-        &bytes,
-        &names,
-        judge::SCORED.children,
-        cpu,
-        &root,
-        judge::NATIVE_LIMIT,
-    ) {
-        Ok(runs) => guard::overhead(&runs, n),
-        Err(e) => bench_error(true, e.text()),
-    };
+    // Each comparison calibrates the protocol's per-case cost (two system
+    // calls, two context switches) itself, on the same protocol around the
+    // reference runner's empty function, before every block and after the
+    // last (`judge::CALIBRATION_GROUPS`), and takes it off both sides.
     let timed = |b: &[PathBuf], c: &[PathBuf], path: CodePath, blocks, formula| match guard::paired(
         b,
         c,
@@ -305,7 +293,7 @@ fn main() {
         &names,
         blocks,
         formula,
-        overhead_ns,
+        judge::CALIBRATION_GROUPS,
         cpu,
         &root,
         judge::NATIVE_LIMIT,
@@ -356,7 +344,8 @@ fn main() {
          \"portable_us_per_verify\": {pus:.3}, \"reference_portable_us_per_verify\": {rpus:.3}, \
          \"portable_speedup\": {ps:.6}, \"guard\": \"{verdict}\", \
          \"timer\": \"child CPU time (wait4), net of the protocol's per-case overhead\", \
-         \"overhead_us\": {ovh:.4}, \"children\": {k}, \
+         \"overhead_us\": {ovh:.4}, \"portable_overhead_us\": {povh:.4}, \
+         \"overhead_groups\": {og}, \"children\": {k}, \
          \"portable_children\": {pk}, \
          \"cross_block\": {cb}, \"cross_block_all\": {cba}, \
          \"rel_mad_candidate\": {rmc:.5}, \"rel_mad_reference\": {rmr:.5}, \
@@ -375,7 +364,9 @@ fn main() {
         rpus = portable.ns_reference / 1000.0,
         ps = portable.speedup,
         k = judge::SCORED.children,
-        ovh = overhead_ns / 1000.0,
+        ovh = scored.overhead_ns / 1000.0,
+        povh = portable.overhead_ns / 1000.0,
+        og = scored.overhead_groups,
         pk = judge::PORTABLE.children,
         cb = num(scored.cross_block),
         cba = num(scored.cross_block_all),

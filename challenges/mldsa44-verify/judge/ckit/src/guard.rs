@@ -138,11 +138,19 @@ pub fn run_value(runs: &[Timed], n: usize) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// The protocol's per-case cost, from the calibration runs (the runner's
-/// `empty` path: the same protocol, a judge-owned function that returns at
-/// once): their [`run_value`].
-pub fn overhead(calibration: &[Timed], n: usize) -> f64 {
-    run_value(calibration, n)
+/// The protocol's per-case cost, from a comparison's calibration runs (the
+/// runner's `empty` path: the same protocol, a judge-owned function that
+/// returns at once; one run before every block and one after the last):
+/// each run's children taken in consecutive groups of `group` (a timed run's
+/// number of children), the [`run_value`] of each group (the estimator of a
+/// timed run: the least child), and the median of those values. NaN with no
+/// group (which [`net`] refuses).
+pub fn overhead(calibration: &[Vec<Timed>], group: usize, n: usize) -> f64 {
+    let values: Vec<f64> = calibration
+        .iter()
+        .flat_map(|run| run.chunks(group.max(1)).map(|g| run_value(g, n)))
+        .collect();
+    median(&values)
 }
 
 /// A raw run value net of the per-case `overhead` (both ns per case); an
@@ -204,6 +212,10 @@ pub struct Paired {
     /// The largest wall time / CPU time of any child (reported: near 1
     /// when nothing preempted the children).
     pub max_wall_cpu: f64,
+    /// The per-case overhead taken off every run value ([`overhead`]), ns,
+    /// and how many group values it is the median of.
+    pub overhead_ns: f64,
+    pub overhead_groups: usize,
 }
 
 /// One timed run of one side, summarised.
@@ -280,6 +292,8 @@ pub fn summarise(blocks: &[(usize, Vec<RunStats>, Vec<RunStats>)], phases: usize
         ns_reference: median(&bs),
         child_spread: median(&every().map(|r| r.spread).collect::<Vec<_>>()),
         max_wall_cpu: every().map(|r| r.wall_cpu).fold(0.0, f64::max),
+        overhead_ns: f64::NAN,
+        overhead_groups: 0,
     }
 }
 
@@ -294,15 +308,17 @@ pub fn mirrored(k: usize, phases: usize) -> bool {
 
 /// Times `reference` against `candidate` on `path` over the encoded cases
 /// `bytes`, whose expected answers are `expect` (`names` name them, for
-/// messages), each run's value net of the per-case `overhead_ns` ([`net`]:
-/// an overhead not under a run's raw value is the judge's failure): `blocks`
-/// mirrored blocks,
-/// block k at layout phase k mod `reference.len()` (each side's runner per
-/// phase, the same phase on both sides), every run pinned to `cpu` and
-/// executed from its own fresh private copy of the runner ([`Copies`]). A
+/// messages): `blocks` mirrored blocks, block k at layout phase k mod
+/// `reference.len()` (each side's runner per phase, the same phase on both
+/// sides), every run pinned to `cpu` and executed from its own fresh private
+/// copy of the runner ([`Copies`]). Each run's value is net of the protocol's
+/// per-case overhead ([`net`]: an overhead not under a run's raw value is the
+/// judge's failure), calibrated within the comparison: a calibration run of
+/// `formula.children x calibration_groups` children on the reference's
+/// phase-0 runner before every block and after the last ([`overhead`]). A
 /// failed run of the candidate, or a wrong answer in it, is the candidate's
 /// failure; any failure or wrong answer of a reference run is Infra, as is
-/// a copy the judge cannot read or make.
+/// a failed calibration run and a copy the judge cannot read or make.
 #[allow(clippy::too_many_arguments)]
 pub fn paired(
     reference: &[PathBuf],
@@ -313,7 +329,7 @@ pub fn paired(
     names: &[String],
     blocks: usize,
     formula: Formula,
-    overhead_ns: f64,
+    calibration_groups: u32,
     cpu: usize,
     dir: &Path,
     limit: Duration,
@@ -324,18 +340,34 @@ pub fn paired(
     let n = expect.len();
     let (ref_bytes, cand_bytes) = (runner_bytes(reference)?, runner_bytes(candidate)?);
     let mut copies = Copies::new()?;
-    let mut run = |runner: &[u8]| -> Result<RunStats, Fail> {
+    let run = |copies: &mut Copies, runner: &[u8]| -> Result<Vec<Timed>, Fail> {
         let exe = copies.make(runner)?;
         let runs = runner::time(&exe, path, bytes, names, formula.children, cpu, dir, limit)?;
         match first_wrong(&runs, expect, names) {
             Some(w) => Err(Fail::Candidate(format!(
                 "a timed run answered wrongly: {w}"
             ))),
-            None => RunStats::of(&runs, n, overhead_ns).map_err(Fail::Infra),
+            None => Ok(runs),
         }
     };
-    let mut out = Vec::with_capacity(blocks);
+    let cal_children = formula.children * calibration_groups.max(1);
+    let mut cal = Vec::with_capacity(blocks + 1);
+    let mut calibrate = |copies: &mut Copies| -> Result<(), Fail> {
+        let exe = copies.make(&ref_bytes[0])?;
+        cal.push(runner::calibrate(
+            &exe,
+            bytes,
+            names,
+            cal_children,
+            cpu,
+            dir,
+            limit,
+        )?);
+        Ok(())
+    };
+    let mut raw = Vec::with_capacity(blocks);
     for k in 0..blocks {
+        calibrate(&mut copies)?;
         let p = k % phases;
         let order = if mirrored(k, phases) {
             [true, false, false, true] // CBBC
@@ -345,16 +377,31 @@ pub fn paired(
         let (mut b, mut c) = (Vec::new(), Vec::new());
         for cand in order {
             if cand {
-                c.push(run(&cand_bytes[p])?);
+                c.push(run(&mut copies, &cand_bytes[p])?);
             } else {
-                b.push(run(&ref_bytes[p]).map_err(|e| {
+                b.push(run(&mut copies, &ref_bytes[p]).map_err(|e| {
                     Fail::Infra(format!("the reference's timing run: {}", e.text()))
                 })?);
             }
         }
-        out.push((p, b, c));
+        raw.push((p, b, c));
     }
-    Ok(summarise(&out, phases))
+    calibrate(&mut copies)?;
+    let groups = cal_children / formula.children.max(1);
+    let o = overhead(&cal, formula.children.max(1) as usize, n);
+    let stats = |runs: &[Vec<Timed>]| -> Result<Vec<RunStats>, Fail> {
+        runs.iter()
+            .map(|r| RunStats::of(r, n, o).map_err(Fail::Infra))
+            .collect()
+    };
+    let out = raw
+        .iter()
+        .map(|(p, b, c)| Ok((*p, stats(b)?, stats(c)?)))
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let mut s = summarise(&out, phases);
+    s.overhead_ns = o;
+    s.overhead_groups = cal.len() * groups as usize;
+    Ok(s)
 }
 
 /// Within its own spread: `p.cross_block` at most `max_dispersion` (not
@@ -431,10 +478,23 @@ mod tests {
             wall_ns: cpu_ns,
             answers: vec![0, 0],
         };
-        // Calibration: the least of its children, per case.
+        // Calibration: per group of a timed run's size (here 2 children), the
+        // least child per case; the median of the groups.
         let cal = vec![t(12), t(10), t(14)];
-        let o = overhead(&cal, 2);
-        assert_eq!(o, 5.0);
+        assert_eq!(overhead(std::slice::from_ref(&cal), 3, 2), 5.0);
+        // Groups [12, 10], [14] and [8, 30], [6]: values 5, 7, 4, 3; median 4.5.
+        let runs = vec![cal.clone(), vec![t(8), t(30), t(6)]];
+        assert_eq!(overhead(&runs, 2, 2), 4.5);
+        // One run far off moves a median of many groups little: 13 runs of
+        // four groups at 5, one at 50.
+        let mut many = vec![vec![t(10); 8]; 13];
+        many[0] = vec![t(100); 8];
+        assert_eq!(overhead(&many, 2, 2), 5.0);
+        assert!(
+            overhead(&[], 2, 2).is_nan(),
+            "no calibration: refused by net"
+        );
+        let o = 5.0;
         // Net values: raw minus the overhead, the spread of the raw times.
         let b = RunStats::of(&[t(50), t(60)], 2, o).unwrap();
         assert_eq!(b.value, 20.0);
@@ -469,6 +529,8 @@ mod tests {
             ns_reference: 1.0,
             child_spread: 0.0,
             max_wall_cpu: 1.0,
+            overhead_ns: 0.0,
+            overhead_groups: 0,
         }
     }
 
@@ -586,7 +648,9 @@ mod tests {
         use crate::runner::tests::fake_script;
         let exe = vec![fake_script(
             "guard-copy",
-            "case \"$0\" in */pqv-timed-*/run-*) printf 'sandbox\\nrun 10 11 1 0\\n' ;; *) exit 70 ;; esac\n",
+            "case \"$0\" in */pqv-timed-*/run-*) ;; *) exit 70 ;; esac\n\
+             [ \"$1\" = empty ] && { printf 'sandbox\\nrun 2 2 0 0\\n'; exit 0; }\n\
+             printf 'sandbox\\nrun 10 11 1 0\\n'\n",
         )];
         let names = vec!["x".to_string(), "y".to_string()];
         let f = Formula { children: 1 };
@@ -601,7 +665,7 @@ mod tests {
             &names,
             2,
             f,
-            0.0,
+            1,
             0,
             &d,
             t,
@@ -619,7 +683,7 @@ mod tests {
                 &names,
                 2,
                 f,
-                0.0,
+                1,
                 0,
                 &d,
                 t,
@@ -633,27 +697,41 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_or_wrong_runs() {
-        use crate::runner::tests::fake_runner;
+        use crate::runner::tests::fake_script;
         let d = std::env::temp_dir();
         let t = Duration::from_secs(20);
         let f = Formula { children: 2 };
         let x = CodePath::Native;
         let want = [1, 0];
-        let good = vec![fake_runner(
+        // A stand-in runner: on the `empty` path, as many children as asked
+        // ($3) at `empty` ns each; otherwise `out` and exit `code`.
+        let runner = |tag: &str, empty: u32, out: &str, code: i32| {
+            vec![fake_script(
+                tag,
+                &format!(
+                    "if [ \"$1\" = empty ]; then printf 'sandbox\\n'; i=0; while [ $i -lt \"$3\" ]; \
+                     do echo 'run {empty} {empty} 0 0'; i=$((i+1)); done; exit 0; fi\n\
+                     printf '{out}'\necho 'runner: case 0: x' >&2\nexit {code}\n"
+                ),
+            )]
+        };
+        let good = runner(
             "guard-good",
+            1,
             "sandbox\\nrun 10 11 1 0\\nrun 12 12 1 0\\n",
             0,
-        )];
-        let bad = vec![fake_runner("guard-bad", "sandbox\\n", 4)];
+        );
+        let bad = runner("guard-bad", 1, "sandbox\\n", 4);
         // The second child of each run answers wrongly.
-        let wrong = vec![fake_runner(
+        let wrong = runner(
             "guard-wrong",
+            1,
             "sandbox\\nrun 10 11 1 0\\nrun 5 5 1 1\\n",
             0,
-        )];
+        );
         let names = vec!["x".to_string(), "y".to_string()];
         let run = |b: &[PathBuf], c: &[PathBuf], blocks| {
-            paired(b, c, x, b"", &want, &names, blocks, f, 0.0, 0, &d, t)
+            paired(b, c, x, b"", &want, &names, blocks, f, 3, 0, &d, t)
         };
         assert!(matches!(run(&good, &bad, 1), Err(Fail::Candidate(_))));
         match run(&good, &wrong, 1) {
@@ -670,13 +748,40 @@ mod tests {
         }
         let r = run(&good, &good, 2).unwrap();
         assert_eq!(r.speedup, 1.0);
-        assert_eq!(r.ns_candidate, 5.0, "min(10, 12) / 2 cases");
+        assert_eq!(
+            r.ns_candidate, 4.5,
+            "min(10, 12) / 2 cases, less 1 / 2 cases"
+        );
         assert!((r.max_wall_cpu - 1.1).abs() < 1e-12);
-        // With an overhead of 2 ns a case: 5 - 2.
-        let r = paired(&good, &good, x, b"", &want, &names, 2, f, 2.0, 0, &d, t).unwrap();
-        assert_eq!(r.ns_reference, 3.0);
+        // Three calibration runs (before each of 2 blocks, after the last) of
+        // 2 x 3 children: 9 groups.
+        assert_eq!((r.overhead_ns, r.overhead_groups), (0.5, 9));
+        // With an overhead of 2 ns a case (4 ns per child over 2 cases): 5 - 2.
+        let cal4 = runner(
+            "guard-cal4",
+            4,
+            "sandbox\\nrun 10 11 1 0\\nrun 12 12 1 0\\n",
+            0,
+        );
+        let r = paired(&cal4, &good, x, b"", &want, &names, 2, f, 3, 0, &d, t).unwrap();
+        assert_eq!((r.ns_reference, r.overhead_ns), (3.0, 2.0));
         // An overhead as large as a run's raw value: the judge's failure.
-        match paired(&good, &good, x, b"", &want, &names, 2, f, 5.0, 0, &d, t) {
+        let cal10 = runner(
+            "guard-cal10",
+            10,
+            "sandbox\\nrun 10 11 1 0\\nrun 12 12 1 0\\n",
+            0,
+        );
+        match paired(&cal10, &good, x, b"", &want, &names, 2, f, 3, 0, &d, t) {
+            Err(Fail::Infra(e)) => assert!(e.contains("calibration"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        // A calibration run that fails: the judge's, whichever side is bad.
+        let nocal = vec![fake_script(
+            "guard-nocal",
+            "[ \"$1\" = empty ] && exit 4\nexit 0\n",
+        )];
+        match paired(&nocal, &good, x, b"", &want, &names, 2, f, 3, 0, &d, t) {
             Err(Fail::Infra(e)) => assert!(e.contains("calibration"), "{e}"),
             other => panic!("{other:?}"),
         }
