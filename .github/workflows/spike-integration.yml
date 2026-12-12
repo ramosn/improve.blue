@@ -3,6 +3,7 @@ name: spike-integration
 on:
   push:
     branches: ["spike/asm-integration"]
+    paths-ignore: ["spike/probe/**", ".github/workflows/spike-probe.yml"]
 permissions:
   contents: read
 jobs:
