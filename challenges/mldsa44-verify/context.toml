@@ -5,15 +5,15 @@ one_line = "Make the C behind a Plutus ML-DSA-44 verify builtin (CIP-0206) faste
 
 stakes = "Every signature check Plutus offers today (Ed25519, ECDSA and Schnorr on secp256k1) is broken by a large quantum computer, and every one is C behind the FFI: libsodium and libsecp256k1, called from cardano-crypto-class. CIP-0206 specifies post-quantum builtins, starting with ML-DSA (FIPS 204), and leaves the implementation and the cost model to the Plutus maintainers, to be calibrated from native benchmarks. That C does not exist in cardano-base yet. Its speed sets the builtin's price: CIP-0206's indicative ML-DSA-44 time, about 0.84 ms, is roughly 16 times Ed25519's intercept of 53,384,111 CPU units (about 53 µs). A verify twice as fast is a builtin half the price, for every script that ever calls it. CPS-0027 names the problem this answers: how Plutus scripts can check quantum-safe signatures."
 
-why_this_instance = "ML-DSA-44 only (FIPS 204, q 8,380,417, k = l = 4, τ 39, γ1 2^17, β 78, ω 80): the smallest post-quantum signature in CIP-0206 (2,420 bytes, key 1,312 bytes), a NIST standard with a mature C baseline, mldsa-native, whose AVX2 and Arm backends the baseline already uses. Pure mode, empty context, 32-byte messages (a transaction hash's size; variable length is a later challenge), raw FIPS 204 encodings: CIP-0206's 4-byte header is parsed in Haskell before the call. The score is wall time on one pinned core of an x86_64 runner, under gcc-13, paired against the reference over 512 fresh verifications; it says nothing about ML-DSA-65 or -87, pre-hash mode, contexts, longer messages, or the FFI and Haskell wrapper around the call."
+why_this_instance = "ML-DSA-44 only (FIPS 204, q 8,380,417, k = l = 4, τ 39, γ1 2^17, β 78, ω 80): the smallest post-quantum signature in CIP-0206 (2,420 bytes, key 1,312 bytes), a NIST standard with a mature C baseline, mldsa-native, whose AVX2 and Arm backends the baseline already uses. Pure mode, empty context, 32-byte messages (a transaction hash's size; variable length is a later challenge), raw FIPS 204 encodings: CIP-0206's 4-byte header is parsed in Haskell before the call. The score is CPU time on one pinned core of an x86_64 runner, under gcc-13, paired against the reference over 1,024 fresh verifications, each under its own key; it says nothing about ML-DSA-65 or -87, pre-hash mode, contexts, longer messages, or the FFI and Haskell wrapper around the call."
 
 cautions = [
   "The score is the C alone. The FFI call, the Haskell wrapper and the Plutus benchmark machine are not in it: the final constant comes from Plutus's budgeting-bench, so a record is a proposal to the Plutus maintainers, not a cost.",
-  "The score is a ratio of wall times on whatever x86_64 CPU the runner has: runner CPUs differ by up to 1.6x in µs per verify, so µs are shown and never ranked, and a record is compared with a new candidate on one machine in one job.",
-  "The scored path uses AVX2, POPCNT, BMI1/2 and ADX on x86_64. No builtin's C uses AVX today (blst uses scalar assembly; libsodium's Ed25519 verify is portable C), so a record goes beyond precedent there. The portable C path must stay within 8% of the reference, and the aarch64 backend is checked in CI, not ranked.",
-  "implied_cpu_units is a projection: Ed25519's intercept scaled by the candidate's wall time over libsodium's Ed25519 verify on the same runner. It is not a costing.",
+  "The score is a ratio of CPU times on whatever x86_64 CPU the runner has: runner CPUs differ by about 1.5x in µs per verify, so µs are shown and never ranked, and a record is compared with a new candidate on one machine in one job. Some runner machines are too noisy to judge; their runs are retried, not ranked.",
+  "The scored path uses AVX2, POPCNT, BMI1/2 and ADX on x86_64. No builtin's C uses AVX today (blst uses scalar assembly; libsodium's Ed25519 verify is portable C), so a record goes beyond precedent there. The portable C path must stay within 8% of the reference, and the aarch64 backend is run for its answers on every submission, not ranked.",
+  "implied_cpu_units is a projection: Ed25519's intercept scaled by the candidate's CPU time over libsodium's Ed25519 verify on the same runner. It is not a costing.",
   "The rules are stricter than speed alone needs, on purpose: assembly only in the two platform directories, only allowlisted instructions (no AVX-512, no CPU detection, no system calls), no mutable global state, at most 64 KiB of stack, clean under two compilers and the sanitizers, and constant time with three documented exemptions.",
-  "Three shortcuts no case can catch are checked by review: comparing fewer than all 32 bytes of c̃, squeezing a fixed number of SHAKE blocks, and dropping the hint decoder's count-min check. The constant-time check sees only the paths the cases take, and review reads the assembly.",
+  "Three shortcuts no case can catch are checked by review: comparing fewer than all 32 bytes of c̃, squeezing a fixed number of SHAKE blocks, and dropping the hint decoder's count-min check. The constant-time check runs under Valgrind and sees only the paths the cases take, and review reads the assembly, for jumps into the middle of an instruction too.",
   "Records are not audited: the judge checks a verify's answers on its cases and the rules, not its design. Treat a record as a fast starting point for a proper review before it goes into cardano-crypto-class.",
 ]
 
@@ -35,7 +35,7 @@ sources = [
 name = "ML-DSA-44 builtin in C and assembly"
 title = "A native ML-DSA-44 verify for Plutus"
 headline = "Make the C behind a post-quantum Plutus builtin faster."
-params = "FIPS 204 · ML-DSA-44 · 32-byte messages · wall time"
+params = "FIPS 204 · ML-DSA-44 · 32-byte messages · CPU time"
 plain = [
   "Smart contracts on Cardano can check signatures with built-in functions written in C. All of today's can be forged by a large enough quantum computer.",
   "ML-DSA is NIST's main standard for quantum-safe signatures. CIP-0206 proposes adding it to Plutus as a new built-in function. Before that can happen, someone has to write the C it would call, and the faster that C is, the cheaper every check on chain will be.",
@@ -57,9 +57,9 @@ diagram_caption = "How an ML-DSA-44 signature is checked, and where this C sits:
 rules = [
   "Change only src/: portable C99, plus intrinsics and .S assembly in src/x86_64/ and src/aarch64/; the header is frozen.",
   "Only allowlisted instructions: AVX2, BMI2 and ADX at most on x86_64, ARMv8.0 Neon on aarch64; no inline asm, pragmas or mutable globals.",
-  "Never accept a bad signature: 102 fresh cases on both code paths, four builds, the sanitizers, Valgrind, and 10,031 differential cases.",
+  "Never accept a bad signature: 102 fresh cases on both code paths, five builds, the sanitizers, Valgrind, 10,031 differential cases, and your Arm code under an emulator.",
   "Constant time, apart from three documented exemptions; the portable path at most 8% slower than the reference's.",
-  "Beat the record by 1% in wall time, paired on the same machine, over 512 fresh signatures.",
+  "Beat the record by 1% in CPU time, paired on the same machine, over 1,024 fresh signatures.",
   "Be honest about which AI model helped, or leave it out.",
 ]
 links = [
@@ -71,14 +71,14 @@ links = [
   { label = "Round 1 (portable C, instructions): record 2.69x by cardanobikes; records also by Ennyw, Schonalf and lisicky", url = "https://github.com/Ryun1/improve.blue/tree/main/challenges/mldsa44-verify/history/v1", note = "The first round's results and landed patches, kept as they were judged: portable C99 ranked by Callgrind instructions, messages of any length." },
   { label = "cardano-crypto-class", url = "https://github.com/IntersectMBO/cardano-base/tree/master/cardano-crypto-class", note = "Where a builtin's C lives (cbits), beside libsodium's and libsecp256k1's bindings." },
 ]
-judge_note = "The judge compiles the tree with the runner's gcc-13 and clang-18, disassembles every object against an instruction allowlist, checks every answer on both code paths in four builds and under Valgrind, and times the native path against the reference on one pinned core. It is not the Plutus evaluator: the builtin, its FFI call and its cost model do not exist yet."
+judge_note = "The judge compiles the tree with the runner's gcc-13 and clang-18, disassembles every object and the linked code against an instruction allowlist, checks every answer on both code paths in five builds, under Valgrind and, for the Arm code, under an emulator, and times the native path against the reference on one pinned core, as the CPU time of sandboxed processes that may make no system call. It is not the Plutus evaluator: the builtin, its FFI call and its cost model do not exist yet."
 
 [scoring]
 formula = "speedup = reference time ÷ your time per verify, native path, paired in 12 mirrored blocks on one pinned core"
 explain = [
-  "Both builds are timed on the same 512 fresh verifications (384 valid signatures of 32-byte messages, 128 with one bit flipped): per case the median of 10 timed passes, then the mean over cases.",
+  "Both builds are timed on the same 1,024 fresh verifications, each under its own key (768 valid signatures of 32-byte messages, 256 with one bit flipped). A run forks five fresh processes that may make no system call, each verifying every case once; its time is the least CPU time per verify the kernel accounted to one of them.",
   "Reference and candidate alternate in mirrored blocks, each block at one of four code placements, so neither a noisy moment nor lucky code alignment decides; the score is the geometric mean of the 12 block ratios.",
-  "µs per verify is shown but not ranked: runner CPUs differ by up to 1.6x. A new record is timed against the current one on the same machine, in the same job.",
+  "µs per verify is shown but not ranked: runner CPUs differ by about 1.5x. A new record is timed against the current one on the same machine, in the same job.",
   "Your portable C path is timed too: more than 8% slower than the reference's is rejected. Before scoring, all 102 verify cases and 10,031 differential cases must pass on both paths.",
 ]
 
@@ -128,18 +128,18 @@ key = "speedup"
 label = "Speedup vs the reference"
 unit = "×"
 better = "higher"
-note = "Wall time, native path, paired on one core: the reference's time over yours."
+note = "CPU time, native path, paired on one core: the reference's time over yours."
 
 [[metrics]]
 key = "us_per_verify"
-label = "Wall time per verify"
+label = "CPU time per verify"
 unit = "µs"
 better = "lower"
-note = "Native path, on the runner that scored it; CPUs differ by up to 1.6x, so it is never ranked."
+note = "Native path, on the runner that scored it; CPUs differ by about 1.5x, so it is never ranked."
 
 [[metrics]]
 key = "reference_us_per_verify"
-label = "Reference, wall time per verify"
+label = "Reference, CPU time per verify"
 unit = "µs"
 better = "lower"
 note = "The reference's native path in the same run."
@@ -153,7 +153,7 @@ note = "The guard, never ranked: under 1 ÷ 1.08 (about 0.926) rejects."
 
 [[metrics]]
 key = "portable_us_per_verify"
-label = "Portable path, wall time per verify"
+label = "Portable path, CPU time per verify"
 unit = "µs"
 better = "lower"
 
@@ -168,7 +168,7 @@ key = "instr"
 label = "Instructions per verify (native path)"
 unit = "instructions"
 better = "lower"
-note = "Callgrind, mean over the 512; reported, not ranked."
+note = "Callgrind, mean over the first 256 cases; reported, not ranked."
 
 [[metrics]]
 key = "cross_block"
@@ -182,4 +182,4 @@ key = "implied_cpu_units"
 label = "Projected builtin intercept"
 unit = "CPU units"
 better = "lower"
-note = "A projection: Ed25519's 53,384,111 units times this verify's wall time over libsodium's Ed25519 verify on the same runner."
+note = "A projection: Ed25519's 53,384,111 units times this verify's CPU time over libsodium's Ed25519 verify on the same runner."

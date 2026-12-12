@@ -3,7 +3,7 @@
 The task, in short: C, with optional x86_64 and aarch64 assembly, that
 verifies one ML-DSA-44 signature of a 32-byte message (FIPS 204, pure
 mode, empty context) faster than the current record on one core, measured
-by `speedup` in wall time. It is the C a future Plutus
+by `speedup` in CPU time. It is the C a future Plutus
 `verifyMlDsaSignature` builtin (CIP-0206) would call.
 [PROMPT.md](PROMPT.md) states the interface and what you may edit;
 [RULES.md](RULES.md) has the C rules the build enforces;
@@ -15,17 +15,29 @@ in) and Rust installed with rustup. The judge also needs Linux, below.
 
 ## The judge needs Linux on x86_64
 
-The judge builds with the runner image's compilers, checks with Valgrind
-and times the native path, so `cb score` needs a Linux x86_64 machine
-whose CPU has AVX2, POPCNT, BMI1, BMI2 and ADX (Intel since Broadwell, AMD
-since Zen; every GitHub x86_64 runner), with gcc-13, clang-18 (the
-cross-compiles use it too), Valgrind (with its headers) and binutils. On
-Ubuntu 24.04, the runner's image, they are the packages `gcc-13`,
-`clang-18`, `binutils`, `valgrind` and `libsodium-dev` (for the Ed25519
-timing behind `implied_cpu_units`): `setup.sh` stops and names what is
-missing, and installs `valgrind` and `libsodium-dev` itself where `sudo`
-needs no password. A CPU without the instruction set fails verify and
-score as an infrastructure failure ("lacks ... ADX"), not as your fault.
+The judge builds with the runner image's compilers, checks with Valgrind,
+runs your aarch64 code under an emulator and times the native path, so
+`cb score` needs:
+
+- **Linux** with seccomp filters (any current kernel; a container must not
+  forbid `seccomp` or `prctl`): the judge runs your code in a child process
+  locked down with seccomp, and fails as an infrastructure failure if it
+  cannot set that up;
+- **x86_64 with AVX2, POPCNT, BMI1, BMI2 and ADX** for the native path
+  (Intel since Broadwell, AMD since Zen; every GitHub x86_64 runner). A CPU
+  without them fails verify and score as an infrastructure failure
+  ("lacks ... ADX"), not as your fault;
+- gcc-13, clang-18 (the cross-compiles use it too), Valgrind with its
+  headers, GNU binutils and libsodium (for the Ed25519 timing behind
+  `implied_cpu_units`), plus, on x86_64, the aarch64 cross compiler and
+  binutils and `qemu-aarch64-static`. On Ubuntu 24.04, the runner's image,
+  these are the packages `gcc-13`, `clang-18`, `binutils`, `valgrind`,
+  `libsodium-dev`, `gcc-13-aarch64-linux-gnu`, `libc6-dev-arm64-cross` and
+  `qemu-user-static` (on an aarch64 machine, `binutils-x86-64-linux-gnu`
+  instead of the last three). `setup.sh` stops and names what is missing,
+  and installs all but `gcc-13`, `clang-18` and `binutils` (which the
+  runner image has) itself where `sudo` needs no password
+  (the three cross packages add about 360 MB on x86_64).
 
 On a Mac, `cb score` cannot run the judge: there is no Valgrind for macOS
 on Apple silicon, and the compilers differ. Use a Linux machine (a cloud
@@ -35,10 +47,12 @@ VM is enough), or Docker:
 docker run --rm -it --platform linux/amd64 -v "$PWD":/work -w /work ubuntu:24.04 bash
 ```
 
-On Apple silicon that container is x86_64 under Rosetta, which has no ADX:
-the judge refuses the native path there (infrastructure failure), and its
-times are not a runner's. Without `--platform linux/amd64` it is arm64
-Linux, where the judge runs your `src/aarch64/` backend as the native path:
+On Apple silicon that container is x86_64 under emulation, which has no
+ADX: the judge refuses the native path there (infrastructure failure), its
+times are not a runner's, and the judge's seccomp sandbox has not been
+tried under it. Without `--platform linux/amd64` it is arm64
+Linux, where the judge runs your `src/aarch64/` backend as the native path,
+natively and under Valgrind, and checks your `src/x86_64/` statically:
 fine for checking your aarch64 code and comparing your own versions on
 it, but submissions are judged and ranked on x86_64 only. Inside the
 container, install the packages above plus git, gh, curl and rustup. The
@@ -108,13 +122,34 @@ changes nothing but your patch, which is then refused.
    not, anywhere.
 4. Use only allowlisted instructions (RULES.md, "Machine code"): x86_64 up
    to AVX2, BMI1/2, ADX, POPCNT; aarch64 ARMv8.0 AdvSIMD. Never detect the
-   CPU: the driver does.
+   CPU: the driver does. The same holds for code only one platform sees:
+   an instruction behind `#if defined(__APPLE__)` is checked like the rest.
 5. Keep it building for every target: the build cross-compiles
    `src/x86_64/` for Linux, macOS and Windows and `src/aarch64/` for Linux
    and macOS. mldsa-native's `.S` files show the portable pattern
    (`MLD_ASM_NAMESPACE`, `.type`/`.size` under `__ELF__`).
 6. Keep the constant-time rule in the assembly too, and the portable path
    within 8% of the reference's.
+7. Your aarch64 code is run on every submission, under an emulator, even
+   though the judge is x86_64: it must give the right answers, and may not
+   make a system call.
+
+**Assembly rules that may surprise you** (RULES.md, "Assembly"), each
+refused at build:
+
+- code only in `.text`, `.text.unlikely`, `.text.startup` or `.text.exit`
+  (no `.text.hot`, no section of your own with `"ax"`);
+- code sections aligned to at most 16 bytes: no `.p2align 5` or `6`, no
+  `.balign 32` or `64` in code (align data in `.rodata` as you like);
+- no `.reloc`, `.include`, `.incbin`, `.macro`, `.irp` or `.altmacro`;
+- no writable data, no writable code, no executable-stack note, no
+  `@gnu_indirect_function`, no constructors;
+- the preprocessed text of every `.S`, for every target (Linux, macOS,
+  Windows for x86_64), must assemble as ELF: no Mach-O- or COFF-only
+  directives such as `.section __TEXT,__text` or
+  `.subsections_via_symbols`; write `.text`;
+- no off-allowlist instruction in any target's view, including code
+  behind `#if defined(__APPLE__)` or `_WIN32`.
 
 The build refuses, before compiling: headers other than `<stdint.h>`,
 `<stddef.h>` and `<string.h>` (and each directory's intrinsics header);
@@ -122,10 +157,12 @@ The build refuses, before compiling: headers other than `<stdint.h>`,
 `.S` outside the architecture directories; `__builtin_*` and
 `__attribute__` outside an allowlist; and names that would let one build
 compile differently from another (`PQV_CT`, `__OPTIMIZE__` and others).
-After compiling, it refuses instructions off the allowlist, writable
-static data and any call outside `memcpy`, `memset`, `memmove` and
-`memcmp` (and libgcc's popcount helpers, for `__builtin_popcount`).
-[RULES.md](RULES.md) has every list.
+After compiling, it refuses instructions off the allowlist (in each
+object, in each cross-compiled ELF object, and in the linked runner),
+writable static data, sections and alignments the rules above refuse, and
+any call outside `memcpy`, `memset`, `memmove` and `memcmp` (and libgcc's
+popcount helpers, for `__builtin_popcount`). [RULES.md](RULES.md) has every
+list.
 
 Constant time is required (option B in [RULES.md](RULES.md)): no branch or
 memory index on input contents except the final verdict, early rejects of
@@ -147,12 +184,16 @@ score, and writes `score.json`. `cb score` exits 0 even when the
 submission fails: read `status` and `reason` in `score.json`. A
 submission it does not find `valid` will not be valid in CI.
 
-Verify runs your code on both paths in four builds and twice under
-Valgrind (memcheck, then the constant-time check), plus 10,031
-differential cases on both paths; score runs Callgrind over 512 cases for
-the reference and for you, then times both in 12 paired blocks on the
-native path and 4 on the portable path: expect minutes, not seconds.
-Locally, `speedup` depends on your CPU model; only the runner's counts.
+Verify runs your code on both paths in four builds and the portable-only
+build, and twice under Valgrind (memcheck, then the constant-time check),
+plus 10,031 differential cases on both paths and, on x86_64, your aarch64
+code under the emulator; score runs Callgrind over 256 cases for the
+reference and for you, then times both in 12 paired blocks on the native
+path and 8 on the portable path, each run five (portable: three) fresh
+processes of 1,024 verifies. On a GitHub x86_64 runner the first setup
+took about 100 s with its packages, a build 20 to 33 s, verify 9 to 17 s
+and score 14 to 21 s. Locally, `speedup` depends on your CPU model; only
+the runner's counts.
 
 ## 4. Submit
 
@@ -201,7 +242,7 @@ it are on the challenge's page of the site and in
 `challenges/mldsa44-verify/results.jsonl`: the last line whose `status` is
 `promoted` (or the `baseline` line if there is none), with its
 `submission` id, `by` and `value` (`speedup` against the reference, in
-wall time on the runner that measured it).
+CPU time on the runner that measured it).
 `jq -c 'select(.status == "promoted" or .status == "baseline") | {submission, by, value}' challenges/mldsa44-verify/results.jsonl | tail -n 1`
 prints it. A submission becomes the record only if Accept measures it at
 least 1.01 times the record on the same cases on the same machine, in both
@@ -226,14 +267,19 @@ yours.
   baseline or to a landed submission.
 - At the build: any breach of the rules ([RULES.md](RULES.md)), any
   warning from gcc-13 or clang-18 (`-Werror`), an instruction off the
-  allowlist, a failed cross-compile, a missing `mldsa44_verify`. The
-  build's message names the file and line (or the unit, symbol and offset
-  of a refused instruction).
+  allowlist (in an object, a cross-compiled object, any target's view of
+  a `.S`, or the linked runner), a section, alignment or symbol the rules
+  refuse, a failed cross-compile, a missing `mldsa44_verify`. The build's
+  message names the file and line (or the unit, symbol and offset of a
+  refused instruction).
 - At verify: a wrong answer on any of the 102 cases on either path in any
   build, a native path that disagrees with the portable one on any of the
-  10,031 differential cases, a crash, a time-out (120 s per run natively,
-  900 s under Valgrind), an ASan or UBSan report, a memcheck error, a
+  10,031 differential cases, a wrong answer from your aarch64 code under
+  the emulator, a crash, a system call (the sandbox kills it), a write to
+  the inputs, a time-out (120 s per run natively, 900 s under Valgrind or
+  the emulator), an ASan or UBSan report, a memcheck error, a
   constant-time error, or more than 64 KiB of stack.
-- At score: a wrong answer on any of the 512 workload cases on either
-  path, or a guard verdict of `regressed` (your portable path more than 8%
-  slower than the reference's in wall time).
+- At score: a wrong answer on any of the 1,024 workload cases on either
+  path, in any timed run, a timed run that fails, or a guard verdict of
+  `regressed` (your portable path more than 8% slower than the
+  reference's in CPU time).

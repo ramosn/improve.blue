@@ -36,7 +36,8 @@ Each returns 1 for a valid ML-DSA-44 signature of the 32-byte `msg`
 (FIPS 204 Algorithm 3, pure mode, empty context: M′ =
 `0x00 ‖ 0x00 ‖ msg`) and 0 for anything else. Each never reads outside
 `pk[0..1312)`, `msg[0..32)` and `sig[0..2420)`, never writes through them,
-and never fails on any input.
+and never fails on any input. The judge enforces the second: the inputs
+are read-only, and a write to them faults.
 
 - `mldsa44_verify` is **required**, and is portable C: the **portable
   path**. It must be defined, with external linkage, by the portable part
@@ -166,14 +167,45 @@ preprocessed output:
 - no `.include` or `.incbin` (they read files at build time);
 - none of GNU as's text macros: `.macro`, `.endm`, `.irp`, `.irpc`,
   `.altmacro`, `.purgem`, `.exitm` (they could assemble a directive's
-  name below the preprocessor). Use C preprocessor macros instead.
+  name below the preprocessor). Use C preprocessor macros instead;
+- no `.reloc`: it writes any bytes of the object at link time, where the
+  object's machine-code check cannot see them.
+
+What the assembly becomes is checked on the objects (below). For a `.S`
+in particular:
+
+- code goes only in `.text`, `.text.unlikely`, `.text.startup` or
+  `.text.exit`; any other executable section (`.text.hot`, a section of
+  your own with `"ax"`) is refused;
+- an executable section may be aligned to at most 16 bytes: no
+  `.p2align 5` or `6`, no `.balign 32` or `64` in code (the layout phases
+  move your code in 16-byte steps, and a larger alignment would hold it
+  still). Data in `.rodata` may be aligned as you like;
+- no writable data (`.data`, `.bss`) and no section both writable and
+  executable; `.note.GNU-stack` must not be `"x"`;
+- no indirect functions (`@gnu_indirect_function`), no
+  `.init_array`/`.fini_array`/`.ctors`/`.dtors`, no `.init`/`.fini` code:
+  nothing of the tree runs before or after the calls;
+- not the judge's names `pqv_tree_text_begin` and `pqv_tree_text_end`
+  (they mark the ends of your code in the linked runner; a second
+  definition fails the build);
+- **every target's view must assemble as ELF.** The build preprocesses
+  each `.S` for every target it is cross-compiled for (Linux, macOS and,
+  for x86_64, Windows), takes each result and assembles it as ELF for the
+  directory's architecture, and checks that code like the rest. So code
+  only macOS or Windows sees (`#if defined(__APPLE__)`) is held to the
+  same instruction allowlist and section rules as the Linux code, and a
+  directive only Mach-O or COFF accepts (`.section __TEXT,__text`,
+  `.subsections_via_symbols`) is refused: write `.text` and keep
+  platform-specific spellings to symbol names.
 
 Write position-independent code that follows the platform's C calling
 convention (System V on x86_64 Linux and macOS, AAPCS64 on aarch64), and
-mark the stack non-executable (the build passes `-Wa,--noexecstack`).
-The baseline's `.S` files are mldsa-native's, whose layout follows blst's:
-one routine per file, `MLD_ASM_NAMESPACE` for the Apple underscore,
-`.type`/`.size` and `.note.GNU-stack` under `__ELF__`.
+mark the stack non-executable (the build passes `-Wa,--noexecstack`; the
+link adds `-z noexecstack`). The baseline's `.S` files are mldsa-native's,
+whose layout follows blst's: one routine per file, `MLD_ASM_NAMESPACE` for
+the Apple underscore, `.type`/`.size` and `.note.GNU-stack` under
+`__ELF__`, code aligned to 4 bytes.
 
 ### The same code in every checked build
 
@@ -227,24 +259,58 @@ the symbol and the offset.
 - Both: undecodable bytes (`(bad)`, `.inst`, a `.word` in a code section)
   are refused.
 
+**Twice: the objects, then the linked runner.** An object's bytes are not
+final: a relocation is filled in only by the link, and a branch to another
+section shows in the object as a placeholder. So the tree's code is checked
+again as it is in every linked runner: the whole of it, between the judge's
+symbols `pqv_tree_text_begin` and `pqv_tree_text_end`, is disassembled in
+one sweep and must be exactly the size of the merged `.text`, with no gap,
+every instruction on the allowlist, and every direct branch landing on the
+start of an instruction of that sweep or on a C library function the build
+may call (`memcpy`, `memset`, `memmove`, `memcmp`, libgcc's popcount
+helpers, through their PLT entries). The same bytes are searched at every
+offset for Valgrind's client-request preamble (the instruction sequence a
+program uses to talk to memcheck or Callgrind), which no compiler emits;
+so is the code of every cross-built ELF object. Your code may not talk to
+the tools that check it.
+
 So the tree cannot detect the CPU, read a clock or a counter, call the
 system, or use AVX-512 or the Arm SHA3 instructions (no current Plutus
 builtin's C uses them; Valgrind 3.22 cannot run the SHA3 ones, and on the
 arm runner they were slower). The driver, not the tree, decides whether the
 native path may run.
 
+The check reads code linearly. An indirect jump or call (`jmp *%rax`,
+`br x9`, a `ret` to an address the code made) can still land inside
+another instruction's bytes, where a refused instruction can hide (on
+x86_64, `0f 05`, `syscall`, fits inside many longer instructions). Doing
+that is a breach of these rules whether or not the build notices; at run
+time the sandbox (below) kills a verify that reaches a system call that
+way.
+
 ### The objects
 
-Every unit is compiled; the units are linked into one relocatable object
-(`ld -r`) per build and checked:
+Every unit is compiled, and each unit's object is checked; the units are
+then linked into one relocatable object (`ld -r`) per build, with the
+judge's linker script, which puts every executable section of the tree into
+one `.text` between `pqv_tree_text_begin` and `pqv_tree_text_end`, and
+that object is checked again:
 
 - No writable data: no non-empty `.data`, `.bss` or other writable
   allocated section (`.data.rel.ro` excepted), no thread-local data, no
-  constructors or destructors (`.init_array`, `.fini_array`, `.ctors`,
-  `.dtors`), no common symbols. `static const` tables and `.rodata` in a
-  `.S` are fine; a mutable `static` or global is not. Verify must be
-  reentrant: the node is multi-threaded, and an FFI call may run on any
-  capability.
+  common symbols. `static const` tables and `.rodata` in a `.S` are fine;
+  a mutable `static` or global is not. Verify must be reentrant: the node
+  is multi-threaded, and an FFI call may run on any capability.
+- No code that runs outside the calls: no constructors or destructors
+  (`.init_array`, `.fini_array`, `.preinit_array`, `.ctors`, `.dtors`), no
+  `.init` or `.fini` code, no indirect function (IFUNC, whose resolver the
+  loader runs before `main`) and no unique global symbol.
+- No section both writable and executable, and no executable-stack note.
+- Code only in `.text`, `.text.unlikely`, `.text.startup` and `.text.exit`,
+  each aligned to at most 16 bytes, and after the merge exactly one
+  executable section, `.text`. So the tree's code is one block that the
+  layout phases move as a whole ([SCORING.md](SCORING.md)); the build
+  checks that each phase's runner moved it by exactly its offset.
 - The only functions the object may call outside itself are `memcpy`,
   `memset`, `memmove` and `memcmp` (compilers emit some of these on their
   own for struct copies and zeroing), and libgcc's `__popcountdi2` and
@@ -258,33 +324,56 @@ Every unit is compiled; the units are linked into one relocatable object
   whether the native entry is defined. The entries are then the only
   global symbols left (`objcopy --keep-global-symbol`), so nothing in
   `src/` can stand in for a function the judge's driver calls.
+- Every runner is linked with `-z noexecstack -z separate-code
+  --error-rwx-segments --error-execstack`, and the linked runner must have
+  no segment both writable and executable and a non-executable
+  `GNU_STACK`; then its code is checked again ("Machine code").
 
 ### Cross-compiles
 
 cardano-node is built for Linux x86_64, macOS aarch64 and Windows, so
 each architecture directory's units are also compiled to objects (not
-linked or run) with clang-18, `-ffreestanding` with the judge's stub
+linked) with clang-18, `-ffreestanding` with the judge's stub
 `<string.h>`, for its targets: `x86_64-linux-gnu`,
 `x86_64-apple-darwin` and `x86_64-windows-gnu` for `src/x86_64/`;
 `aarch64-linux-gnu` and `aarch64-apple-darwin` for `src/aarch64/`. A
-directory that fails to compile for any of them refuses the build. The
-directory of the architecture the judge is not running on is also
-preprocessed for its Linux target and put through the token rules above,
-so its rule breaches are caught on either machine. Its machine code is
-checked only where it is built natively: the x86_64 judge never runs or
-disassembles `src/aarch64/` (CI's unranked arm job does).
+directory that fails to compile for any of them refuses the build. For
+each target, on either judge:
 
-### The four builds
+- the portable units and that directory's units are preprocessed for the
+  target and put through the token rules above, so code only one platform
+  sees is scanned too. Where no gcc of the judge builds for the target
+  (macOS, Windows, and on an aarch64 judge x86_64 Linux) they are also
+  preprocessed with `__clang__` undefined, as a gcc there would see them.
+  The one difference between the targets' rules: `__attribute__((sysv_abi))`
+  is allowed for Windows (mldsa-native puts it on its x86_64 assembly
+  routines' declarations there);
+- every `.S` is assembled as ELF from that target's preprocessed text and
+  checked ("Assembly");
+- each C unit's ELF (Linux) object is disassembled and checked like the
+  host's: the instruction allowlist, its sections, IFUNC and unique
+  symbols, Valgrind's preamble. Mach-O and COFF objects are compiled, not
+  disassembled (GNU objdump reads only ELF here).
 
-Each compiles the same `src/` with the frozen interface header and links
-the judge's driver (`judge/c/runner.c`):
+So a breach in the other architecture's directory, or in code only one
+platform compiles, refuses the build on either machine. On an x86_64 judge,
+which is where submissions are judged, `src/aarch64/` is also built and run
+("Both paths are judged").
+
+### The builds
+
+Each compiles `src/` with the frozen interface header and links the
+judge's driver (`judge/c/runner.c`). The first four compile the portable
+units and the host's architecture directory:
 
 | Build | Compiler | Flags | Used for |
 |---|---|---|---|
-| `gcc` | gcc-13 | common | answers, the differential, memcheck, stack, Callgrind, wall time: the scored build |
+| `gcc` | gcc-13 | common | answers, the differential's native path, memcheck, stack, Callgrind, the native path's timing: the scored build |
 | `clang` | clang-18 | common | answers, from a second compiler |
 | `asan` | gcc-13 | `-std=c99 -pedantic -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fno-stack-protector -fstack-clash-protection -D_FORTIFY_SOURCE=0 -fsanitize=address,undefined -fno-sanitize-recover=all` | answers under ASan and UBSan (leak detection off) |
 | `ct` | gcc-13 | common, `-g -DPQV_CT` | the constant-time check |
+| `gcc-portable` | gcc-13 | common | the portable units alone, no architecture directory: the portable path's answers, the differential's portable path, stack, and the portable guard's timing |
+| `gcc-aarch64` | aarch64-linux-gnu-gcc-13 | common (for aarch64) | on an x86_64 judge only: the portable units and `src/aarch64/`, linked statically, whose native path verify runs under `qemu-aarch64` |
 
 Common flags: `-std=c99 -pedantic -Wall -Wextra -Werror -O2
 -fno-stack-protector -fstack-clash-protection -D_FORTIFY_SOURCE=0`, and on
@@ -302,19 +391,49 @@ The scored `gcc` runner is linked four times, with 0, 16, 32 and 48 bytes
 of the judge's own padding code placed just before the tree's object:
 `.bin/gcc`, `.bin/gcc-16`, `.bin/gcc-32`, `.bin/gcc-48`. The code is the
 same; only where it falls against 64-byte boundaries differs, and the
-score averages over the four ([SCORING.md](SCORING.md)).
+score averages over the four ([SCORING.md](SCORING.md)). With
+`.bin/gcc-portable` and `.bin/gcc-aarch64` that makes nine output files
+(on an aarch64 judge the last is left empty).
 
 ### Both paths are judged
 
 Verify runs every check on the portable path, and on the native path when
 the tree defines the native entry for the machine it runs on: the answers
 in every build, memcheck, the constant-time check and the stack limit. The
-differential set (10,031 cases) runs on both paths of the `gcc` build,
-whose answers must be identical and right. Bench ranks the native path and
-times the portable path as a guard: more than 8% slower than the
-reference's portable path rejects the submission ([SCORING.md](SCORING.md)).
-On aarch64 the same is checked by CI's arm job on the baseline; submissions
-are judged on x86_64 only.
+portable path is judged on `gcc-portable`, where it cannot reach the
+architecture directory, and also on the combined builds. The differential
+set (10,031 cases) runs on the portable path of `gcc-portable` and the
+native path of `gcc`, whose answers must be identical and right. Bench
+ranks the native path and times the portable path, on `gcc-portable`, as a
+guard: more than 8% slower than the reference's portable path rejects the
+submission ([SCORING.md](SCORING.md)).
+
+Submissions are judged on x86_64. There the judge also runs `src/aarch64/`:
+the `gcc-aarch64` build's native path answers the 102 verify cases and
+every fifth differential case (2,007) under `qemu-aarch64-static`, inside
+the judge's launcher (below), and every answer must be right. That run
+checks answers only: no Valgrind, no constant-time check, no stack figure
+and no timing on aarch64. CI's arm job also runs everything natively on
+aarch64, on the baseline.
+
+### At run time
+
+Natively, every check run of the `gcc`, `gcc-portable` and `clang` builds
+and every timed run calls your code only in a child process of the driver.
+Before the first call the inputs are copied into one read-only area (each
+field 64-byte aligned, with unaddressable gaps between fields for the
+sanitizers and memcheck), and the child closes its standard streams and
+locks itself down with seccomp: the thread that calls your code may make
+exactly `exit`, `exit_group` and `rt_sigreturn`; the child's other thread,
+which only waits, `futex` and `restart_syscall` as well. Any other system
+call, or another system-call ABI, kills the child (SIGSYS). A child killed by any signal, that exits
+non-zero, writes to its inputs or leaves an answer unwritten fails your
+submission. Under Valgrind (memcheck, the constant-time check, Callgrind)
+and in the `asan` build your code runs in the driver's own process (those
+tools need system calls of their own); the emulated aarch64 run runs it
+under the launcher's system-call allowlist, which allows no new process,
+no signal to another process, no write but to standard output and error,
+no file opened for writing, no socket and no `ptrace`.
 
 The driver checks the CPU before it runs the native path: on x86_64 it
 needs AVX2 (with the operating system saving the YMM state), POPCNT, BMI1,
@@ -327,8 +446,10 @@ infrastructure failure. Nothing is checked on aarch64.
 
 ### Stack
 
-At most 64 KiB (65,536 bytes), on the scored (`gcc`) build, on each path,
-measured and enforced. The driver runs every verify case on one thread
+At most 64 KiB (65,536 bytes), measured and enforced on the gcc builds
+(`gcc` on each path, `gcc-portable` on the portable path; the guard below
+also holds in the emulated `gcc-aarch64` run, where no figure is taken).
+The driver runs every verify case on one thread
 whose 1 MiB stack is painted with a pattern; the deepest byte that changed,
 measured from the calling frame, is the figure reported, and must be within
 the limit. The figure includes the driver's own two frames below the
@@ -396,10 +517,11 @@ reads each one ("What review checks").
 
 - Only an account's first 10 Submission runs in any 24 hours are judged.
   Later runs are refused and still count, and cancelled runs count too.
-- Each run of a build takes at most 120 s natively and 900 s under
-  Valgrind; each compiler or tool step of the build at most 180 s.
+- Each run of a runner takes at most 120 s natively (a timed run's five
+  children included) and 900 s under Valgrind or the emulator; each
+  compiler or tool step of the build at most 180 s.
 - The portable-path guard rejects a candidate whose portable path is more
-  than 8% slower than the reference's portable path in wall time, that is
+  than 8% slower than the reference's portable path in CPU time, that is
   `portable_speedup` under 1 / 1.08 (about 0.926)
   ([SCORING.md](SCORING.md)).
 
@@ -417,16 +539,30 @@ not a valid record ([THREAT_MODEL.md](THREAT_MODEL.md)):
 - the hint decoder keeps every check of HintBitUnpack (order, count bounds,
   zero tail);
 - the assembly: no data-dependent branch or index the cases happened to
-  miss, no computed jump into the middle of an instruction (the machine
-  check reads the code linearly), the calling convention kept on every
-  target the cross-compiles build for;
+  miss, no computed jump into the middle of an instruction or into data
+  (the machine check reads the code linearly), the calling convention kept
+  on every target the cross-compiles build for;
+- the same behaviour under Valgrind as on the hardware: no code that tells
+  the two apart (by addresses, by an instruction's behaviour, by anything
+  else) to take another path under the checks. The constant-time check
+  runs under memcheck, so such code would pass it and still branch on the
+  data in the timed runs; the judge cannot see this, so it is a review
+  item and a breach of these rules;
+- no off-allowlist instruction in code that only macOS or Windows compiles:
+  their C objects are not disassembled, and an intrinsic that needs no
+  instruction-set flag (`__rdtsc`, say) would pass there;
 - no undefined behaviour the sanitizers happened to miss, and nothing in
   the portable part that only works on x86_64.
+
+Anything that gets past the judge by breaking these rules, or the rules
+above, is a rules violation, found or not: the maintainer can remove a
+landed record that breaks them, by hand, whenever it is found (taking a
+record down is not automated).
 
 ## Records
 
 - A record must beat the current one by at least 1%
-  (`min_improvement_bips = 100`) in wall time on the native path, in both
+  (`min_improvement_bips = 100`) in CPU time on the native path, in both
   of two independent runs on `main`, each timing your build against the
   record's on the same machine ([SCORING.md](SCORING.md)).
 - Every valid patch lands on `main` with you as its author, record or not.

@@ -326,9 +326,10 @@ pub fn memcheck(
     })
 }
 
-/// Instructions per call of the measured frame (`pqv_measured`), one per
-/// case in order, from Callgrind's dump after each call (the runner's
-/// CALLGRIND_DUMP_STATS in check mode).
+/// The instructions Callgrind collected in the measured frame
+/// (`--toggle-collect=pqv_measured`) over every call of a `check` run: its
+/// "Collected" total at exit (one figure for the whole run; divide by the
+/// cases for a mean).
 pub fn callgrind(
     exe: &Path,
     path: CodePath,
@@ -336,7 +337,7 @@ pub fn callgrind(
     n: usize,
     work: &Path,
     limit: Duration,
-) -> Result<Vec<u64>, Fail> {
+) -> Result<u64, Fail> {
     std::fs::create_dir_all(work).map_err(|e| Fail::Infra(e.to_string()))?;
     let out = work.join("cg.out");
     let out_arg = format!("--callgrind-out-file={}", out.display());
@@ -346,7 +347,6 @@ pub fn callgrind(
         "--toggle-collect=pqv_measured",
         "--collect-atstart=no",
         "--separate-threads=no",
-        "-q",
         out_arg.as_str(),
         exe_s.as_str(),
         path.arg(),
@@ -356,27 +356,20 @@ pub fn callgrind(
     if !o.ok() {
         return Err(failed(&o, "under callgrind: ", o.stderr_tail(3000)));
     }
-    // cg.out.1 .. cg.out.n, one per call; cg.out (the exit dump) is empty.
-    let mut counts = Vec::with_capacity(n);
-    for k in 1..=n {
-        let f = work.join(format!("cg.out.{k}"));
-        let text = std::fs::read_to_string(&f)
-            .map_err(|e| Fail::Infra(format!("callgrind dump {}: {e}", f.display())))?;
-        let v = text
-            .lines()
-            .find_map(|l| {
-                l.strip_prefix("totals:")
-                    .or_else(|| l.strip_prefix("summary:"))
-            })
-            .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-            .ok_or_else(|| Fail::Infra(format!("no totals in {}", f.display())))?;
-        counts.push(v);
-        let _ = std::fs::remove_file(&f);
-    }
-    if work.join(format!("cg.out.{}", n + 1)).exists() {
-        return Err(Fail::Infra(format!("more than {n} callgrind dumps")));
-    }
-    Ok(counts)
+    parse_check(&o.stdout, n)?;
+    collected(&o.stderr).ok_or_else(|| Fail::Infra("callgrind printed no Collected total".into()))
+}
+
+/// Callgrind's "Collected : <n>" line (its log, at exit).
+pub fn collected(log: &[u8]) -> Option<u64> {
+    String::from_utf8_lossy(log).lines().find_map(|l| {
+        let rest = l.split_once("Collected : ")?.1.trim();
+        if !rest.is_empty() && rest.len() <= 20 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            rest.parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
 /// One sandboxed child of a `time` run: its CPU time (the kernel's
@@ -391,24 +384,60 @@ pub struct Timed {
 
 /// `exe <path> time <children> <cpu>`: pinned to CPU `cpu`, the runner's
 /// supervisor forks `children` sandboxed children one after another, each
-/// calling every one of the `n` cases exactly once, in order, and prints
-/// per child its CPU and wall time and its answers. The supervisor prints
-/// everything, so output it should not have printed is the judge's failure.
+/// calling every case (`names`, one per case) exactly once, in order, and
+/// prints per child its CPU and wall time and its answers. The supervisor
+/// prints everything, so output it should not have printed is the judge's
+/// failure.
 #[allow(clippy::too_many_arguments)]
 pub fn time(
     exe: &Path,
     path: CodePath,
     bytes: &[u8],
-    n: usize,
+    names: &[String],
     children: u32,
     cpu: usize,
     dir: &Path,
     limit: Duration,
 ) -> Result<Vec<Timed>, Fail> {
+    time_word(exe, path.arg(), bytes, names, children, cpu, dir, limit)
+}
+
+/// The calibration: [`time`] on the runner's `empty` path, the same
+/// protocol around a judge-owned function that returns at once. Its children's
+/// CPU time per case is the protocol's own cost. No code of the tree runs,
+/// so any failure is the judge's.
+pub fn calibrate(
+    exe: &Path,
+    bytes: &[u8],
+    names: &[String],
+    children: u32,
+    cpu: usize,
+    dir: &Path,
+    limit: Duration,
+) -> Result<Vec<Timed>, Fail> {
+    time_word(exe, EMPTY, bytes, names, children, cpu, dir, limit)
+        .map_err(|e| Fail::Infra(format!("the calibration: {}", e.text())))
+}
+
+/// The runner's path word of the calibration's empty function.
+pub const EMPTY: &str = "empty";
+
+#[allow(clippy::too_many_arguments)]
+fn time_word(
+    exe: &Path,
+    word: &str,
+    bytes: &[u8],
+    names: &[String],
+    children: u32,
+    cpu: usize,
+    dir: &Path,
+    limit: Duration,
+) -> Result<Vec<Timed>, Fail> {
+    let n = names.len();
     let (k, c) = (children.to_string(), cpu.to_string());
     let o = proc::run(
         &exe.display().to_string(),
-        &[path.arg(), "time", &k, &c],
+        &[word, "time", &k, &c],
         dir,
         bytes,
         limit,
@@ -419,6 +448,15 @@ pub fn time(
     }
     parse_times(&o.stdout, n, children as usize)
         .map_err(|e| Fail::Infra(format!("timing run: {e}")))
+}
+
+/// An answer as messages say it: the runner reports 0, 1, or 2 for any
+/// other return value.
+pub fn answer_text(a: i64) -> String {
+    match a {
+        2 => "something other than 0 or 1".into(),
+        a => a.to_string(),
+    }
 }
 
 fn parse_times(stdout: &[u8], n: usize, children: usize) -> Result<Vec<Timed>, String> {
@@ -507,6 +545,17 @@ pub(crate) mod tests {
         assert!(parse_times(b"ready\nrun 10 12 1 0 1\n", 3, 1).is_err());
         assert!(parse_times(b"sandbox\nrun 0 12 1 0 1\n", 3, 1).is_err());
         assert!(parse_times(b"sandbox\nrun 10 12 1 0 1\nstack 3\n", 3, 1).is_err());
+    }
+
+    #[test]
+    fn callgrind_totals() {
+        assert_eq!(
+            collected(b"==12== Events    : Ir\n==12== Collected : 123456\n==12==\n"),
+            Some(123456)
+        );
+        assert_eq!(collected(b"==12== Collected : 12x\n"), None);
+        assert_eq!(collected(b"==12== Collected : \n"), None);
+        assert_eq!(collected(b""), None);
     }
 
     #[test]
@@ -624,7 +673,8 @@ pub(crate) mod tests {
         let t = Duration::from_secs(20);
         let d = std::env::temp_dir();
         let p = CodePath::Native;
-        let time = |exe: &Path| time(exe, p, b"", 2, 1, 0, &d, t);
+        let names = vec!["a".to_string(), "b".to_string()];
+        let time = |exe: &Path| time(exe, p, b"", &names, 1, 0, &d, t);
         assert!(matches!(
             time(&fake_runner("t70", "sandbox\\n", RUNNER_FAILED)),
             Err(Fail::Infra(_))

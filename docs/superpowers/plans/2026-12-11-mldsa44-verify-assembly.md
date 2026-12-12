@@ -9,7 +9,8 @@ Decided by Ryan, 2026-12-11 (last three after the spikes):
    baseline enables them: mldsa-native v2.1.0 with its native backends.
 3. Rank by wall time on one core, as a `speedup` (cb 0.6.3 cannot rank absolute µs: Preflight's
    A/A band is fixed around 1.0 and the baseline's two runs must agree on the absolute value, while
-   runner CPUs differ by up to 50%). µs per verify is printed as a secondary metric.
+   runner CPUs differ by up to 50%). µs per verify is printed as a secondary metric. (Since the
+   review the time is the CPU time of sandboxed child processes: "After the review".)
 4. 32-byte messages only. Variable length is a separate challenge, later.
 5. x86_64 may use AVX2 and POPCNT (mldsa-native's backend needs exactly these; no current builtin
    uses AVX, so this goes beyond precedent, knowingly), plus BMI1/BMI2/ADX as blst does. No
@@ -117,7 +118,7 @@ path is more than 8% slower than the reference's portable path.
   msg in every region, the trap and hint classes at volume) run natively on both paths of the gcc
   build; the two paths' answers must be identical and match the expectations.
 
-## Score (WP2, parameters from the wall-time spike)
+## Score (WP2, parameters from the wall-time spike; superseded by "After the review")
 
 - Workload: 512 fresh cases per run (384 valid, 128 one-bit twins), 32-byte messages.
 - Per side, time per verify from repeated passes over the workload on one pinned CPU; candidate
@@ -182,6 +183,115 @@ runner's OpenSSL 3.0 has no ML-DSA to time against the native reference), libsod
 CIP-0206 kept with provisional values marked `TODO(deploy)`. CI's `arm` job runs
 `scripts/ci/check-arm.sh mldsa44-verify` on `ubuntu-24.04-arm` (W4 allows that one job by name).
 
+## After the review (2026-12-12)
+
+A security review of the branch (fixes 1 and 2 on `mldsa44-asm`, run on GitHub's runners through
+the throwaway branch `spike/asm-integration`) found that the judge as WP2 built it could be beaten
+around its static checks:
+
+- **Run time.** The tree's code shared a process with the in-process timer (`CLOCK_MONOTONIC_RAW`
+  per call) and the judge's state; the inputs were writable heap buffers, the thread's stack and
+  the process outlived each call, and the timed passes repeated the same 512 cases under 8 keys,
+  so a verify could cache answers (`exploit-cache`, the stack cache), and nothing stopped a system
+  call reached by a computed jump.
+- **Static.** The machine check read unit objects only, so a `.reloc` or a jump across sections
+  could land on bytes the check never saw as instructions; Valgrind's client requests let code tell
+  memcheck and Callgrind what to see; writable-and-executable sections, an executable stack, IFUNC
+  and constructors ran or hid code; code in `.text.hot` or aligned past 16 bytes escaped the layout
+  phases; code only macOS or Windows (or only gcc) sees was not scanned; `src/aarch64/` never ran on
+  the x86_64 judge.
+
+What changed (the challenge's docs describe each as the code does it):
+
+- **Timing**: the driver's supervisor forks a fresh child per run, which closes fds 0-2 and locks
+  itself with seccomp (verify thread: `exit`, `exit_group`, `rt_sigreturn`) before the tree runs;
+  the inputs are one read-only arena; a run's time is the child's `ru_utime + ru_stime` from
+  `wait4`; a run's value is the minimum over K children (5 native, 3 portable) of CPU time / n;
+  every timed child's answers are checked. Workload: 1,024 cases, a fresh key each, 256 one-bit
+  twins at seeded shuffled positions. Portable guard on the new portable-only build
+  `gcc-portable`, 8 blocks, one phase; `unstable` from the scored comparison first, `regressed`
+  only when the portable comparison is stable. Bench pins to the highest allowed CPU. New bench keys
+  `timer`, `children`, `portable_children`, `child_spread`, `max_wall_cpu`, `blocks_requested`,
+  `portable_blocks`, `instr_cases`; Callgrind over 256 cases. `PQV_TEST_NO_ADX` is gone.
+- **Static**: the linked runner's tree range is checked as linked (allowlist, branch targets,
+  imports via PLT and GOT); Valgrind's preamble refused at every offset; `.reloc` refused; section,
+  IFUNC, segment and link-flag checks; every executable section merged into one `.text` between
+  `pqv_tree_text_begin`/`_end`, alignment at most 16, the phases checked; per-target, per-view
+  (`-U__clang__`) preprocessed scans; every `.S` assembled as ELF for each target's view and
+  machine-checked; cross-built ELF objects disassembled and object-checked.
+- **aarch64 on x86_64**: the build links `.bin/gcc-aarch64` (static, cross gcc-13) and verify runs
+  its native path under `qemu-aarch64-static` inside the launcher `judge/c/emubox.c` (seccomp
+  allowlist from `strace`, listed in `judge/ckit/README.md`) on the 102 cases and 2,007
+  differential cases, answers only. **Nine** build outputs.
+
+Measurements (GitHub runners, 2026-12-12; 8 integration runs, 28 VMs, ubuntu-24.04 and
+ubuntu-24.04-arm; CPU models Xeon 6975P-C, 6973P-C, Platinum 8573C, EPYC 7763, 9V45, 9V74,
+Neoverse-N2, V3). On the last run every VM passed setup, cached setup, build, verify ×2, bench ×5,
+verify and bench as `nobody`, `cargo test --locked --release` (90 tests) and every preflight patch.
+
+- Times (setup after apt; x86_64 / aarch64): apt update 6-16 s / 7-13 s, base packages 12-21 s /
+  13-26 s, the cross packages 4-9 s and +364 MB (`gcc-13-aarch64-linux-gnu
+  libc6-dev-arm64-cross qemu-user-static`) / 5-7 s and +18 MB (`binutils-x86-64-linux-gnu`);
+  setup 48-64 s / 42-69 s (cargo 11-16 s, then the reference's runners and the emulated self-test),
+  cached 0-1 s; build 20-33 s / 23-26 s; verify 9-17 s / 9-12 s (15-16 s as `nobody`); bench
+  14-21 s / 17-18 s; the 10,031 cases under qemu and the filter 2-3 s. A full setup with apt: 103 s
+  / 82 s.
+- `wait4` against the child's own `CLOCK_PROCESS_CPUTIME_ID`: +34-71 µs on a 57 ms child (6975P-C),
+  +77-114 µs on a 53 ms child (N2, the tick sometimes moving ~1 ms from utime to stime; the sum
+  unaffected). An empty child: 48-86 µs by `wait4` on x86_64, 94-141 µs on N2; against a child's
+  22-33 ms, a constant 0.2-0.4% on both sides of a ratio.
+- A/A (baseline against reference, byte-identical runners, 12 blocks, `max_dispersion` 0.02),
+  recounted from the raw logs: 192 benches, 175 `pass` with sd 13 bips and worst +63 against the
+  100-bip bar; 17 `unstable`, 11 of them on the two Xeon 6973P-C VMs seen (11 of 12 runs there),
+  the other 6 on AMD EPYC models. `max_dispersion` caught every comparison beyond ±70 bips (worst
+  −210, a 6973P-C). EPYC 9V45 / 9V74 A/A means about +14 / +26 bips (a bias the phases do not
+  cancel; a quarter of the bar): more A/A on AMD would say whether to raise the bar.
+- Per model, from the first count (186 benches; the per-model n and means before the recount):
+
+  | CPU model | n (pass/unstable) | speedup − 1, bips: mean / sd / worst | cross_block median / max | child_spread median | max_wall_cpu median / max |
+  |---|---|---|---|---|---|
+  | Neoverse-N2 | 78 / 0 | +1 / 10 / −27 | 0.0046 / 0.010 | 0.0067 | 1.015 / 1.038 |
+  | Xeon 6975P-C | 36 / 0 | +1 / 7 / +20 | 0.0033 / 0.009 | 0.0101 | 1.015 / 1.054 |
+  | EPYC 7763 | 28 / 2 | −6 / 17 / −42 | 0.0095 / 0.023 | 0.0085 | 1.014 / 1.105 |
+  | EPYC 9V45 | 9 / 3 | +14 / 25 / +63 | 0.0134 / 0.022 | 0.0196 | 1.028 / 1.034 |
+  | Xeon 6973P-C | 1 / 11 | −9 / 71 / −210 (unstable) | 0.035 / 0.079 | 0.0169 | 1.014 / 1.027 |
+  | Xeon Platinum 8573C | 6 / 0 | −1 / 8 / +16 | 0.0044 / 0.006 | 0.0077 | 1.011 / 1.015 |
+  | EPYC 9V74 | 5 / 1 | +26 / 24 / +69 | 0.0104 / 0.031 | 0.0086 | 1.013 / 1.024 |
+  | Neoverse-V3 | 6 / 0 | +1 / 7 / −12 | 0.0032 / 0.004 | 0.0040 | 1.012 / 1.015 |
+
+- µs per verify, native / portable: Xeon 6975P-C 23.3 / 60, Xeon 6973P-C 22 / 57, Xeon 8573C
+  32.3 / 80, EPYC 7763 29.9 / 84, EPYC 9V45 20.9 / 56, EPYC 9V74 24.9 / 74, Neoverse-N2 31.6 / 54,
+  Neoverse-V3 29.4 / 40.
+- Exploits: every review PoC (`exploit-awx`, `-cache`, `-hidden`, `-hot`, `-osasm`, `-reloc`,
+  `-xstack`) and fix 1's hooks (`ifunc`, `init`, `preinit`) refused at build on both hosts. The
+  stack cache without its Valgrind preamble builds and is rejected at verify (the paths disagree,
+  natively on aarch64; a wrong answer in the emulated run on x86_64); its bench gain was +29 and
+  +34 bips on N2, inside A/A noise (fresh children, nothing repeated).
+
+Evidence per static finding (unit tests in `judge/ckit`): linked code `linked_hidden_jump_is_refused`,
+`linked_relocated_word_is_checked`, `branch_targets`, `plt_and_markers`, `plt_slots_and_their_names`;
+`.reloc` `reloc_is_refused_in_assembly`; Valgrind requests `valgrind_preamble_at_any_offset`;
+sections `section_refusals`, `sections_are_read_and_the_baselines_pass`; segments `segments`,
+`merge_script_and_link_flags`; layout `layout_shifts_must_be_the_phases` (`layout_shifts` was
+`0,16,32,48` in every runner bench); cross scans `target_attributes_extend_the_list`,
+`os_conditional_inline_asm_is_seen_by_that_targets_scan`; non-ELF `.S`
+`non_elf_assembly_is_checked_as_elf`. On the runners GNU objdump read no Mach-O (the first run failed
+on `x86_64-apple-darwin`), hence only ELF objects are disassembled and every `.S` is checked as ELF.
+Beyond the review's brief: cross-built ELF objects also get the section, IFUNC and preamble checks
+(what makes x86_64-only patches bite on the aarch64 judge). Small changes: `proc::Out` derives
+`Debug` (for `sandbox.rs`); the tests' fake runners are written by `cp` (an ETXTBSY race seen once);
+the emubox test needed `-D_GNU_SOURCE` once, not twice, and a static native test program.
+
+Not done or not enforceable, recorded in `THREAT_MODEL.md`: computed jumps (the linear sweep);
+code that tells Valgrind from hardware by behaviour (so the constant-time rule rests on review);
+Mach-O and COFF objects not disassembled (an intrinsic such as `__builtin_ia32_rdtsc` in
+macOS-only C would pass); gcc's macOS/Windows view is clang with `-U__clang__`; the emulated run
+checks answers only; and the tree's code runs unsandboxed under Valgrind and in the `asan` build
+(memcheck, ct, Callgrind before bench's timing), bounded there only by the static checks and the
+job (`nobody`, no network). The integration ran the challenge's commands directly, not through
+`cb score --sandbox` or cb's build sandbox: the deploy PR's CI is the first run of the new judge
+through cb.
+
 ## Deploy runbook (not executed; only on Ryan's word)
 
 What cb 0.6.3 does with the files (source at tag `cb-v0.6.3`, checked in scratch copies of this
@@ -208,8 +318,14 @@ branch plus main's 21 result lines and 10 patches, 2026-12-11):
 Steps:
 
 1. **Before.** No Accept, Submission or Comment run in flight; `cb pending mldsa44-verify` on
-   `main` is `[]`. Merge `main` into `mldsa44-asm` so the branch has every v1 result line and
-   patch. Close the open mldsa44-verify pull requests with the note below: a v1 pull request cut
+   `main` is `[]`. **Merge `main` into `mldsa44-asm` first**, so the branch has every v1 result
+   line and patch (main gains landed v1 patches daily; re-run `cb pending` after the merge). Run
+   `judge/crosscheck/openssl-check.sh` (OpenSSL >= 3.5) on the merged branch: its last run,
+   2026-12-11, predates the 1,024-case workload. Apply every `preflight/policy/` patch by hand on
+   both architectures (no workflow does): each must be refused at build, `aarch64-hidden-syscall`
+   at verify on x86_64. Delete the throwaway branch `spike/asm-integration` (local and
+   `origin`); `spike/native-valgrind` and `spike/walltime` are older spikes, delete them too unless
+   still wanted. Close the open mldsa44-verify pull requests with the note below: a v1 pull request cut
    before the move can still pass the gate after it (a changed copy of a v1 patch that applies
    gates `ok`, builds-on included, and would be judged as v2). Optional: set `status = "draft"`
    for the move, so the gate refuses new pull requests ("challenge status is draft") until the
@@ -230,7 +346,13 @@ Steps:
    `history/v1/results.jsonl`. Check in the checkout: `cb pending mldsa44-verify` prints
    `{"pending":[],"stuck":[]}`; `cb feed --base-url https://example.invalid --at <now>` exits 0
    with no new warning (verified on a scratch copy).
-3. **Merge** the PR from `mldsa44-asm` (CI green, the arm job included; `--admin` by Ryan). CI and
+3. **Merge** the PR from `mldsa44-asm` (CI green, the arm job included; `--admin` by Ryan). This
+   PR's CI is the first run of the new judge through cb (the challenges job's `cb preflight`, in
+   cb's build sandbox with nine `outputs`): check its log for the nine outputs and for verify and
+   bench passing as `nobody` before merging. CI's x86_64 legs and the arm job now install more
+   packages in setup: on x86_64 `gcc-13-aarch64-linux-gnu`, `libc6-dev-arm64-cross` and
+   `qemu-user-static` (+364 MB, 4-9 s) besides `valgrind` and `libsodium-dev`; on arm
+   `binutils-x86-64-linux-gnu` (+18 MB). CI and
    Site run; Accept's fan-out fires on the deleted patches and finds nothing pending. The site
    shows mldsa44-verify as `pending` (or `draft`): empty board, no record, the v1 credit only as
    the link. People who have entries only here (Ennyw, lisicky at the time of writing) drop off
@@ -243,7 +365,15 @@ Steps:
    Site is dispatched: the page shows `open` (unless draft), record = the baseline, 1.0. If the
    two runs disagree by more than half the bar cb writes `stage: baseline, status: infra_failed`,
    and accept-plan then refuses every retry (it checks the stage): delete that line by hand on
-   `main`, then dispatch again.
+   `main`, then dispatch again. Expect the same line when a run fails as infrastructure, which an
+   `unstable` guard is (not checked against cb's source: look at the line's `reason`). **`unstable` depends on the
+   machine**: on the Intel Xeon 6973P-C 11 benches in 12 were `unstable` (score.sh's one retry runs
+   on the same VM, so it will likely fail again); the job log's `cpu_model` says which. If the
+   baseline lands on one, delete the line and re-dispatch: a new job gets a new VM (2 of 28 VMs
+   were 6973P-C). Do not raise `max_dispersion` to get past one model: it is what caught every A/A
+   comparison beyond ±70 bips. The same holds for promotions: an `unstable` Accept run is
+   `infra_failed`, retried by the next drain, and left for the maintainer after three; if that
+   happens on a 6973P-C, dispatch Accept again rather than change the judge.
 6. **Targets**: from the baseline line's two runs, set `libsodium-ed25519`'s value to the mean of
    `reference_us_per_verify / ed25519_us_per_verify` and `cip-0206-time`'s to
    `reference_us_per_verify / 840`, with the CPU model and figures in each note; remove the
@@ -254,10 +384,10 @@ What a later variable-length sibling reuses: the whole kit (`judge/ckit/`, `judg
 with a length prefix back in the case encoding, KIT_VERSION v1), the trimmed baseline with
 `mld_sign_verify`'s length argument restored, the arch directories as they are (no backend
 routine depends on the message length), the policy, machine check, cross-compiles, layout
-phases and paired wall time unchanged, the differential set with a message-length axis added,
+phases and paired CPU time unchanged, the differential set with a message-length axis added,
 `cases.rs`'s `length`/`long` classes from v1 (`git show` before 2fb0536) and the ACVP and
 CIP-0206 vectors kept in `challenges/plutus-ml-dsa-44/vectors/`, `check-arm.sh`, and this
-runbook. It needs its own wall-time spike for the per-byte cost (a mean over cases of mixed
+runbook. It needs its own timing spike for the per-byte cost (a total over cases of mixed
 lengths is no longer one number) and its own `min_improvement_bips`.
 
 ### Note for entrants
@@ -270,9 +400,12 @@ lengths is no longer one number) and its own `min_improvement_bips`.
 > What changed: the baseline is now mldsa-native v2.1.0 *with* its x86_64 AVX2 and aarch64
 > backends; you may write assembly (`.S`) and intrinsics in `src/x86_64/` and `src/aarch64/`
 > (machine code checked against an allowlist: up to AVX2, BMI2 and ADX; ARMv8.0 Neon); messages
-> are 32 bytes (`mldsa44_verify(pk, msg[32], sig)`); and the score is wall time on one core,
-> paired against the reference on the same machine, with your portable C path guarded at 8%. The
-> record starts again at the baseline. Rules: RULES.md; scoring: SCORING.md.
+> are 32 bytes (`mldsa44_verify(pk, msg[32], sig)`); and the score is CPU time on one core (fresh
+> sandboxed processes that may make no system call), paired against the reference on the same
+> machine, with your portable C path guarded at 8%. Your aarch64 code runs under an emulator on
+> every submission and must answer right. The record starts again at the baseline. Rules:
+> RULES.md; scoring: SCORING.md. To run the judge locally you need Linux x86_64 with AVX2, BMI2
+> and ADX; `setup.sh` now also installs the aarch64 cross compiler and `qemu-user-static`.
 >
 > Porting a v1 patch: your portable changes still belong in the portable part (`src/pqverify.c`,
 > `src/mldsa_native/`). Update the entry point to the fixed 32-byte message (drop `msglen`, call

@@ -14,6 +14,11 @@
 # `guard` may say `unstable` on a shared arm runner; only a failed bench (exit 1 or 2) fails the
 # job, so a reference that disagrees with the cases or a judge that cannot run on aarch64 is
 # caught. The challenge must be patch mode with a baseline/ (the only kind with platform code).
+# The challenge's setup.sh installs what it needs on aarch64 (for mldsa44-verify: valgrind,
+# libsodium-dev and binutils-x86-64-linux-gnu, through passwordless sudo, which GitHub's arm runner
+# has). Its build writes eight of its nine outputs there (.bin/gcc-aarch64, the emulated build, is
+# x86_64 only); nothing here creates the output files beforehand, which only cb's build sandbox
+# needs.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/ci/lib.sh

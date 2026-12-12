@@ -164,12 +164,18 @@ cb changed.
 The repository has four open challenges: aiken-lms, plutus-ml-dsa-44,
 plutus-slh-dsa and mldsa44-verify (C with x86_64 and aarch64 backends,
 judged with the C verify kit in its `judge/ckit/`, not a cb kit; its judge
-needs Linux x86_64 with Valgrind and a CPU with AVX2, POPCNT, BMI1, BMI2
-and ADX, which every GitHub x86_64 runner has, and fails as infrastructure
-without them; its build writes seven outputs, the four runners and the
-scored runner at three more layout phases, `.bin/gcc-16`, `-32`, `-48`,
-all listed in `[build_sandbox]`; its setup.sh installs Valgrind and
-libsodium with `sudo apt-get` on a runner). Every
+needs Linux x86_64 with seccomp, Valgrind and a CPU with AVX2, POPCNT,
+BMI1, BMI2 and ADX, which every GitHub x86_64 runner has, and fails as
+infrastructure without them; its build writes nine outputs, the four
+runners, the scored runner at three more layout phases (`.bin/gcc-16`,
+`-32`, `-48`), the portable-only `.bin/gcc-portable` and the static aarch64
+`.bin/gcc-aarch64` (empty on an aarch64 judge), all listed in
+`[build_sandbox]`; its setup.sh installs Valgrind, libsodium and, on
+x86_64, `gcc-13-aarch64-linux-gnu`, `libc6-dev-arm64-cross` and
+`qemu-user-static` (about 360 MB, 4 to 9 s), on aarch64
+`binutils-x86-64-linux-gnu`, with `sudo apt-get` on a runner; its bench
+ends `unstable`, an infrastructure failure, on some CPU models more than
+others: 11 benches in 12 on the Intel Xeon 6973P-C, 2026-12-12). Every
 workflow takes the slug from the pull request or the dispatch. What is
 shared, or still written for one challenge:
 
@@ -196,8 +202,12 @@ shared, or still written for one challenge:
   W4 allows it by name) runs `scripts/ci/check-arm.sh mldsa44-verify`:
   setup, build, verify and bench of the baseline on aarch64, without cb
   (the pinned cb has no aarch64 Linux build). It ranks nothing; it fails
-  when the aarch64 backend or the judge stops building or verifying there.
-  Submissions are never run on aarch64. It skips aiken-lms's `cb preflight`, which the
+  when the aarch64 backend or the judge stops building or verifying there,
+  never on bench's `guard` (a bench that ends `unstable` passes). Its
+  setup installs `binutils-x86-64-linux-gnu` (about 18 MB) to disassemble
+  the x86_64 cross objects. Submissions are never run natively on aarch64:
+  their aarch64 native path runs under qemu at verify on x86_64, for its
+  answers. The challenges job skips aiken-lms's `cb preflight`, which the
   rehearsal's R01 runs in the same CI run, and plutus-ml-dsa-44's,
   which takes about 37 minutes on a laptop: it runs only in the Preflight
   workflow, so dispatch Preflight for plutus-ml-dsa-44 after any change to

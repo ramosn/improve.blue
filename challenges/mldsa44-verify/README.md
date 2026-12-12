@@ -6,17 +6,18 @@ in portable C with optional x86_64 and aarch64 backends in assembly or
 intrinsics, accepting and rejecting exactly what FIPS 204 does. A
 submission is a patch to `src/`. The judge compiles it under strict rules,
 checks its machine code against an instruction allowlist, checks its
-answers on both code paths in four builds and under Valgrind, and times
-its native path against the reference's on one core.
+answers on both code paths in five builds, under Valgrind and, for its
+aarch64 code, under an emulator, and times its native path against the
+reference's on one core, as the CPU time of sandboxed processes.
 
 **Status: open (v2).** v2 (2026-12) replaced the first round, which ranked
 portable C99 by Callgrind instructions on messages of any length: the
 baseline now carries mldsa-native's native backends, messages are 32
-bytes, and the score is wall time. The first round's records and patches
+bytes, and the score is CPU time. The first round's records and patches
 are kept in `history/v1/`. On the GitHub x86_64 runners the reference's
-native path takes about 20.5 to 31.8 µs a verify, depending on the CPU
-model, and its portable path 52 to 82 µs. Tracking issue:
-Ryun1/improve.blue#73.
+native path takes about 21 to 32 µs a verify, depending on the CPU model,
+and its portable path 56 to 84 µs ([SCORING.md](SCORING.md)). Tracking
+issue: Ryun1/improve.blue#73.
 
 This README is for anyone who wants to know what is judged and how:
 participants, their coding agents and reviewers. To take part, follow
@@ -109,45 +110,59 @@ Licences: [NOTICE](NOTICE).
 
 ## How a submission is judged
 
-`setup.sh` builds the judge (`judge/`, Rust) and the reference's seven
-runners. Then, for each submission:
+`setup.sh` builds the judge (`judge/`, Rust; on x86_64 also the launcher
+`judge/bin/emubox`) and the reference's runners (eight; nine on x86_64),
+and on x86_64 runs the reference's aarch64 build under the launcher as a
+self-test. Then, for each submission:
 
 1. **Build** (`build.sh`, the only step that compiles submission bytes;
    sandboxed in CI). The source policy; the cross-compiles of the
    architecture directories (clang-18, objects only: x86_64 for Linux,
-   macOS and Windows, aarch64 for Linux and macOS; the other
-   architecture's directory also preprocessed and token-checked); then
-   four builds of `src/` with the judge's driver `judge/c/runner.c`: `gcc`
-   (scored), `clang`, `asan` (ASan and UBSan), `ct` (the constant-time
-   build), each compiling the portable units and the host's architecture
-   directory. The `gcc`, `asan` and `ct` builds must preprocess `src/` to
-   the same tokens. Every unit's object is disassembled and checked
-   against the instruction allowlist; the portable part must link alone;
-   the tree is linked into one object, checked for writable data and
-   outside calls, and left exporting only the entry symbols. The scored
-   runner is linked at four code-layout phases. Output:
-   `.bin/{gcc,clang,asan,ct,gcc-16,gcc-32,gcc-48}`, the native entry, and
-   the list of `PQV_DECLASSIFY` uses.
+   macOS and Windows, aarch64 for Linux and macOS), with each target's
+   preprocessed scan, every `.S` assembled as ELF from each target's view
+   and machine-checked, and the Linux objects disassembled and checked;
+   then four builds of `src/` with the judge's driver `judge/c/runner.c`:
+   `gcc` (scored), `clang`, `asan` (ASan and UBSan), `ct` (the
+   constant-time build), each compiling the portable units and the host's
+   architecture directory. The `gcc`, `asan` and `ct` builds must
+   preprocess `src/` to the same tokens. Every unit's object is
+   disassembled and checked against the instruction allowlist and for its
+   sections; the portable part must link alone; the tree is linked into
+   one object whose code is one `.text`, checked for writable data,
+   outside calls and code that runs before `main`, and left exporting only
+   the entry symbols; every linked runner is checked again (its segments,
+   and the tree's code as linked). The scored runner is linked at four
+   code-layout phases, and the build checks that the tree's code moved by
+   each. Then `gcc-portable` (the portable part alone, scored flags) and,
+   on x86_64, `gcc-aarch64` (the aarch64 build, static). Output: nine
+   files, `.bin/{gcc,clang,asan,ct,gcc-16,gcc-32,gcc-48,gcc-portable,gcc-aarch64}`
+   (the last empty on an aarch64 judge), the native entry, and the list of
+   `PQV_DECLASSIFY` uses.
 2. **Verify** (`verifier/run`). 102 cases and 10,031 differential cases
    from the seed ([SAFETY.md](SAFETY.md)). The frozen reference must give
    every expected answer on both of its paths first (else an
    infrastructure failure). Then the candidate, in order: every build must
-   agree on whether the native entry exists; the gcc build on each path;
-   the differential on each path of the gcc build (identical and right);
-   the clang build, the ASan and UBSan build, memcheck on the gcc build,
-   and the constant-time check (the `ct` build under memcheck with every
-   input byte undefined), each on each path; the stack limit (64 KiB) on
-   each path. The first failure is the verdict. Output:
+   agree on whether the native entry exists; `gcc-portable` on the
+   portable path and `gcc` on each path; the differential on the portable
+   path of `gcc-portable` and the native path of `gcc` (identical and
+   right); the clang build, the ASan and UBSan build, memcheck on the gcc
+   build, and the constant-time check (the `ct` build under memcheck with
+   every input byte undefined), each on each path; the stack limit
+   (64 KiB) on each path; on x86_64, the aarch64 native path under
+   `qemu-aarch64-static` inside the launcher, on the 102 cases and every
+   fifth differential case. The first failure is the verdict. Output:
    `{"ok": …, "detail": …}`.
-3. **Score** (`bench/run`). 512 cases from the seed (384 valid, 128 one-bit
-   twins); the reference must answer all as expected on both paths (else
-   an infrastructure failure), then the candidate must. Callgrind counts
-   the native path's instructions (reported). Then, on one pinned CPU, the
+3. **Score** (`bench/run`). 1,024 cases from the seed, each under its own
+   key (768 valid, 256 one-bit twins at seeded positions); the reference
+   must answer all as expected on both paths (else an infrastructure
+   failure), then the candidate must. Callgrind counts the native path's
+   instructions on the first 256 (reported). Then, on one pinned CPU, the
    reference and the candidate are timed in 12 mirrored blocks on the
-   native path, three at each of four code-layout phases: `speedup` is the
-   geometric mean of the blocks' time ratios. The portable path is timed
-   in 4 blocks as a guard. Output: `{"metrics": {…}}`
-   ([SCORING.md](SCORING.md)).
+   native path, three at each of four code-layout phases, each run the
+   least CPU time per verify of five fresh sandboxed processes: `speedup`
+   is the geometric mean of the blocks' time ratios. The portable path is
+   timed on `gcc-portable` in 8 blocks as a guard. Output:
+   `{"metrics": {…}}` ([SCORING.md](SCORING.md)).
 
 The cases come from plutus-ml-dsa-44's generator (`judge/harness/src/mldsa.rs`
 and `mldsa/fips.rs`) over RustCrypto `ml-dsa =0.1.2`, which checks every
@@ -158,25 +173,39 @@ seed's cases as JSON lines: `cases verify 7`, `cases workload 7`,
 ### The driver
 
 `judge/c/runner.c` reads cases from stdin (per case `pk[1312] ‖ sig[2420]
-‖ msg[32]`, 3,764 bytes, no length prefix) and copies each input into a
-heap buffer of exactly its length. Its first argument picks the path:
-`portable` calls `mldsa44_verify`; `native` calls the host's
-`mldsa44_verify_<arch>` (a weak reference) when the object defines it and
-the CPU has its instruction set (x86_64: AVX2 with YMM state, POPCNT,
-BMI1, BMI2 and ADX, by `cpuid` and `xgetbv`; ADX not required under
-Valgrind, whose CPUID does not advertise it; nothing on aarch64), and the
-portable entry when the object has none. `run entries` prints the native
-entry. `run <path> check` calls the verify on each case on one thread with
-a painted 1 MiB stack and prints one answer per line and then
-`stack <bytes>`; in the `gcc` build the stack below the 64 KiB limit is a
-guard, and reaching it exits 3 ("stack over 65536 bytes"). `run <path>
-time <warmup> <passes> <cpu>` pins itself to `<cpu>` and prints, per timed
-pass, the nanoseconds of each call. The driver's own failures (memory,
-threads, stdin, stdout, pinning, a CPU without the native instruction
-set) exit 70, an infrastructure failure. Every call goes through
-`pqv_measured`, the frame Callgrind measures, on both paths. In the `ct`
-build it marks the inputs undefined for memcheck before each call and the
-result defined after it.
+‖ msg[32]`, 3,764 bytes, no length prefix) and copies them into one
+read-only area, each field 64-byte aligned with an unaddressable gap after
+it. Its first argument picks the path: `portable` calls `mldsa44_verify`;
+`native` calls the host's `mldsa44_verify_<arch>` (a weak reference) when
+the object defines it and the CPU has its instruction set (x86_64: AVX2
+with YMM state, POPCNT, BMI1, BMI2 and ADX, by `cpuid` and `xgetbv`; ADX
+not required under Valgrind, whose CPUID does not advertise it; nothing on
+aarch64), and the portable entry when the object has none. `run entries`
+prints the native entry. `run <path> check` prints `sandbox`, then one
+answer per line and `stack <bytes>`: natively the process that reads the
+cases and prints never calls the tree; it forks a child that calls the
+verify on each case on one thread with a painted 1 MiB stack, after
+locking itself with seccomp to `exit`, `exit_group` and `rt_sigreturn`.
+Under Valgrind and in the `asan` build it runs the calls in its own
+process and prints `ready` instead, as `run <path> check-plain` always
+does (the emulated run only). In the `gcc` builds the stack below the
+64 KiB limit is a guard, and reaching it exits 3 ("stack over 65536
+bytes"). `run <path> time <children> <cpu>` pins itself to `<cpu>`, forks
+`<children>` such children one after another, each calling every case
+once, and prints per child `run <cpu_ns> <wall_ns> <answers>`, the CPU
+time from `wait4`. The driver's own failures (memory, stdin, stdout,
+pinning, fork, a sandbox it cannot set up, a CPU without the native
+instruction set) exit 70, an infrastructure failure; a child that fails
+after the sandbox is up (a signal, SIGSYS included, a non-zero exit, a
+write to the inputs, an answer unwritten) exits 4, the candidate's. Every
+call goes through `pqv_measured`, the frame Callgrind measures, on both
+paths. In the `ct` build it marks the inputs undefined for memcheck before
+each call and the result defined after it.
+
+`judge/c/emubox.c` is the launcher of the emulated aarch64 run: it closes
+every descriptor above 2, sets a core limit of 0, installs a seccomp
+allowlist and runs `qemu-aarch64-static` with an empty environment
+([judge/ckit/README.md](judge/ckit/README.md) lists the allowlist).
 
 ## The kit
 
@@ -184,9 +213,10 @@ The generic part of the judge, the **C verify kit**, is kept apart so that
 the sibling challenges (`slhdsa128s-verify`, `shrincs-verify`,
 `leansphincs-verify`) reuse it: `judge/ckit/` (the source policy,
 toolchain pins and flags, cross-compiles, the machine-code allowlist,
-object checks, the driver protocol, memcheck, ctgrind, Callgrind and the
-paired wall time) and `judge/c/` (the driver and
-the interface header). It is in this repository, not in `cb`: cb 0.6.3
+object, section, segment and linked-code checks, the emulated run, the
+driver protocol, memcheck, ctgrind, Callgrind and the paired CPU-time
+comparison) and `judge/c/` (the sandboxed driver, the emulator's launcher
+and the interface header). It is in this repository, not in `cb`: cb 0.6.3
 knows only the `rust` and `uplc` kits, so `challenge.toml` names no kit.
 [judge/ckit/README.md](judge/ckit/README.md) says what a challenge
 supplies; `KIT_VERSION` records the version.
@@ -196,8 +226,8 @@ supplies; `KIT_VERSION` records the version.
 ```text
 challenge.toml  context.toml  NOTICE  KIT_VERSION  results.jsonl
 README.md PROMPT.md RULES.md SCORING.md SAFETY.md SUBMITTING.md THREAT_MODEL.md
-setup.sh        build the judge and the reference's seven runners
-build.sh        judge/bin/cbuild: candidate/src -> .bin/{gcc,clang,asan,ct,gcc-16,gcc-32,gcc-48}
+setup.sh        build the judge and the reference's runners
+build.sh        judge/bin/cbuild: candidate/src -> .bin/, nine runners
 verifier/run    judge/bin/verify
 bench/run       judge/bin/bench
 baseline/       include/pqverify.h (frozen), src/ (editable: portable part, x86_64/, aarch64/)
@@ -207,30 +237,34 @@ preflight/broken/  broken patches cb preflight must see refused by verify
 preflight/policy/  patches the build must refuse
 submissions/    landed patches
 history/v1/     the first round's results.jsonl and landed patches (not judged)
-judge/          ckit/ (the kit), c/ (driver, header), harness/ (ML-DSA-44
+judge/          ckit/ (the kit), c/ (driver, launcher, header), harness/ (ML-DSA-44
                 cases and the cbuild, verify, bench, cases binaries),
                 crosscheck/ (OpenSSL), vendor/
 ```
 
 ## Requirements
 
-The judge runs on Linux x86_64 (the `ubuntu-24.04` runner) with a CPU
-that has AVX2, POPCNT, BMI1, BMI2 and ADX: gcc-13, clang-18, Valgrind and
-binutils, plus Rust through rustup for the judge, and libsodium
-(`libsodium-dev`) for the Ed25519 timing behind `implied_cpu_units`.
-`setup.sh` refuses to run elsewhere and names what is missing. On aarch64
-Linux it runs, with the aarch64 backend as the native path (CI's arm job
-checks the baseline there, unranked); on macOS it does not run
-([SUBMITTING.md](SUBMITTING.md)).
+The judge runs on Linux x86_64 (the `ubuntu-24.04` runner) with seccomp
+and a CPU that has AVX2, POPCNT, BMI1, BMI2 and ADX: gcc-13, clang-18,
+Valgrind and binutils, plus Rust through rustup for the judge, libsodium
+(`libsodium-dev`) for the Ed25519 timing behind `implied_cpu_units`, and
+for the aarch64 build and its emulated run `gcc-13-aarch64-linux-gnu`,
+`libc6-dev-arm64-cross` and `qemu-user-static`. `setup.sh` refuses to run
+elsewhere and names what is missing. On aarch64 Linux it runs, with the
+aarch64 backend as the native path and `binutils-x86-64-linux-gnu` to
+disassemble the x86_64 cross objects (CI's arm job checks the baseline
+there, unranked); on macOS it does not run ([SUBMITTING.md](SUBMITTING.md)).
 
 ## Not measured yet
 
 Still open: where the native path's time goes (Keccak against NTT,
 arithmetic and the C glue); how much a record's margin moves across the
-runners' CPU models; the runner's wall-time noise under Accept's actual
-load, against the spike's A/A figures; what the constant-time rule costs
-an optimised variant; `implied_cpu_units` against a local
-`budgeting-bench`; how a record behaves when built with clang (15 to 28%
-faster than gcc on the native build in the spike); and submissions' aarch64
-code run natively (CI's arm job runs the baseline only). None of these
-changes how a submission is judged.
+runners' CPU models; the timing noise under Accept's actual load, against
+the A/A figures of 2026-12-12, and how often Accept lands on a machine the
+guard finds too noisy; whether the AMD EPYC models' A/A bias (+14 and +26
+bips) calls for a higher bar; what the constant-time rule costs an
+optimised variant; `implied_cpu_units` against a local `budgeting-bench`;
+how a record behaves when built with clang (15 to 28% faster than gcc on
+the native build in the spike); and submissions' aarch64 code timed, or
+checked under Valgrind (it is run emulated for its answers only). None of
+these changes how a submission is judged.

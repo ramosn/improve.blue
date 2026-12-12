@@ -62,23 +62,50 @@ pub struct Formula {
     pub children: u32,
 }
 
-/// A run's value: the minimum over its children of CPU time / `n`
-/// (nanoseconds per verify).
+/// A run's raw value: the minimum over its children of CPU time / `n`
+/// (nanoseconds per case), the protocol's per-case cost included.
 pub fn run_value(runs: &[Timed], n: usize) -> f64 {
     runs.iter()
         .map(|r| r.cpu_ns as f64 / n as f64)
         .fold(f64::INFINITY, f64::min)
 }
 
+/// The protocol's per-case cost, from the calibration runs (the runner's
+/// `empty` path: the same protocol, a judge-owned function that returns at
+/// once): their [`run_value`].
+pub fn overhead(calibration: &[Timed], n: usize) -> f64 {
+    run_value(calibration, n)
+}
+
+/// A raw run value net of the per-case `overhead` (both ns per case); an
+/// error (the judge's) unless the overhead is finite, non-negative and
+/// smaller than the raw value.
+pub fn net(raw: f64, overhead: f64) -> Result<f64, String> {
+    if overhead.is_finite() && overhead >= 0.0 && raw.is_finite() && raw > overhead {
+        Ok(raw - overhead)
+    } else {
+        Err(format!(
+            "the calibration's per-case overhead ({overhead:.1} ns) is not smaller than a timed \
+             run's {raw:.1} ns per case"
+        ))
+    }
+}
+
 /// The first answer of a timed child that is not the expected one.
-pub fn first_wrong(runs: &[Timed], expect: &[i64]) -> Option<String> {
+pub fn first_wrong(runs: &[Timed], expect: &[i64], names: &[String]) -> Option<String> {
     runs.iter().enumerate().find_map(|(k, r)| {
         r.answers
             .iter()
             .zip(expect)
             .enumerate()
             .find(|(_, (g, w))| g != w)
-            .map(|(i, (g, w))| format!("child {k}, case {i}: returned {g}, expected {w}"))
+            .map(|(i, (g, w))| {
+                let name = names.get(i).map(String::as_str).unwrap_or("?");
+                format!(
+                    "child {k}, case {i} ({name}): returned {}, expected {w}",
+                    runner::answer_text(*g)
+                )
+            })
     })
 }
 
@@ -123,18 +150,20 @@ pub struct RunStats {
 }
 
 impl RunStats {
-    pub fn of(runs: &[Timed], n: usize) -> RunStats {
+    /// `value` is [`run_value`] net of `overhead` ([`net`]); the spread and
+    /// wall / CPU are of the raw times.
+    pub fn of(runs: &[Timed], n: usize, overhead: f64) -> Result<RunStats, String> {
         let cpu: Vec<f64> = runs.iter().map(|r| r.cpu_ns as f64).collect();
         let min = cpu.iter().copied().fold(f64::INFINITY, f64::min);
         let max = cpu.iter().copied().fold(0.0, f64::max);
-        RunStats {
-            value: run_value(runs, n),
+        Ok(RunStats {
+            value: net(run_value(runs, n), overhead)?,
             spread: max / min - 1.0,
             wall_cpu: runs
                 .iter()
                 .map(|r| r.wall_ns as f64 / r.cpu_ns as f64)
                 .fold(0.0, f64::max),
-        }
+        })
     }
 }
 
@@ -196,7 +225,10 @@ pub fn mirrored(k: usize, phases: usize) -> bool {
 }
 
 /// Times `reference` against `candidate` on `path` over the encoded cases
-/// `bytes`, whose expected answers are `expect`: `blocks` mirrored blocks,
+/// `bytes`, whose expected answers are `expect` (`names` name them, for
+/// messages), each run's value net of the per-case `overhead_ns` ([`net`]:
+/// an overhead not under a run's raw value is the judge's failure): `blocks`
+/// mirrored blocks,
 /// block k at layout phase k mod `reference.len()` (each side's runner per
 /// phase, the same phase on both sides), every run pinned to `cpu`. A
 /// failed run of the candidate, or a wrong answer in it, is the candidate's
@@ -208,22 +240,25 @@ pub fn paired(
     path: CodePath,
     bytes: &[u8],
     expect: &[i64],
+    names: &[String],
     blocks: usize,
     formula: Formula,
+    overhead_ns: f64,
     cpu: usize,
     dir: &Path,
     limit: Duration,
 ) -> Result<Paired, Fail> {
     assert_eq!(reference.len(), candidate.len(), "one runner per phase");
+    assert_eq!(expect.len(), names.len(), "a name per case");
     let phases = reference.len();
     let n = expect.len();
     let run = |exe: &Path| -> Result<RunStats, Fail> {
-        let runs = runner::time(exe, path, bytes, n, formula.children, cpu, dir, limit)?;
-        match first_wrong(&runs, expect) {
+        let runs = runner::time(exe, path, bytes, names, formula.children, cpu, dir, limit)?;
+        match first_wrong(&runs, expect, names) {
             Some(w) => Err(Fail::Candidate(format!(
                 "a timed run answered wrongly: {w}"
             ))),
-            None => Ok(RunStats::of(&runs, n)),
+            None => RunStats::of(&runs, n, overhead_ns).map_err(Fail::Infra),
         }
     };
     let mut out = Vec::with_capacity(blocks);
@@ -298,16 +333,54 @@ mod tests {
         };
         let runs = vec![t(1000, 1100), t(900, 1800), t(950, 950)];
         assert_eq!(run_value(&runs, 2), 450.0);
-        let s = RunStats::of(&runs, 2);
+        let s = RunStats::of(&runs, 2, 0.0).unwrap();
+        assert_eq!(s.value, 450.0);
         assert!((s.spread - (1000.0 / 900.0 - 1.0)).abs() < 1e-12);
         assert_eq!(s.wall_cpu, 2.0);
-        assert_eq!(first_wrong(&runs, &[1, 0]), None);
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(first_wrong(&runs, &[1, 0], &names), None);
         let mut bad = runs.clone();
         bad[2].answers[1] = 1;
         assert_eq!(
-            first_wrong(&bad, &[1, 0]).unwrap(),
-            "child 2, case 1: returned 1, expected 0"
+            first_wrong(&bad, &[1, 0], &names).unwrap(),
+            "child 2, case 1 (b): returned 1, expected 0"
         );
+        bad[2].answers[1] = 2;
+        assert!(first_wrong(&bad, &[1, 0], &names)
+            .unwrap()
+            .contains("returned something other than 0 or 1"));
+    }
+
+    #[test]
+    fn the_protocols_overhead_is_taken_off_both_sides() {
+        let t = |cpu_ns| Timed {
+            cpu_ns,
+            wall_ns: cpu_ns,
+            answers: vec![0, 0],
+        };
+        // Calibration: the least of its children, per case.
+        let cal = vec![t(12), t(10), t(14)];
+        let o = overhead(&cal, 2);
+        assert_eq!(o, 5.0);
+        // Net values: raw minus the overhead, the spread of the raw times.
+        let b = RunStats::of(&[t(50), t(60)], 2, o).unwrap();
+        assert_eq!(b.value, 20.0);
+        assert!((b.spread - 0.2).abs() < 1e-12);
+        let c = RunStats::of(&[t(30)], 2, o).unwrap();
+        assert_eq!(c.value, 10.0);
+        // The ratio of net values: (25 - 5) / (15 - 5) = 2, where the raw
+        // values would say 25 / 15.
+        let p = summarise(&[(0, vec![b.clone()], vec![c.clone()])], 1);
+        assert_eq!(p.speedup, 2.0);
+        assert_eq!((p.ns_reference, p.ns_candidate), (20.0, 10.0));
+        // An overhead not under a raw value is refused (the judge's).
+        assert_eq!(net(10.0, 4.0), Ok(6.0));
+        assert!(net(5.0, 5.0).is_err());
+        assert!(net(4.0, 5.0).is_err());
+        assert!(net(10.0, f64::NAN).is_err());
+        assert!(net(10.0, -1.0).is_err());
+        assert!(RunStats::of(&[t(10)], 2, o).is_err());
+        assert_eq!(net(10.0, 0.0), Ok(10.0));
     }
 
     fn p(speedup: f64, cross_block: f64) -> Paired {
@@ -428,11 +501,13 @@ mod tests {
             "sandbox\\nrun 10 11 1 0\\nrun 5 5 1 1\\n",
             0,
         )];
-        let run =
-            |b: &[PathBuf], c: &[PathBuf], blocks| paired(b, c, x, b"", &want, blocks, f, 0, &d, t);
+        let names = vec!["x".to_string(), "y".to_string()];
+        let run = |b: &[PathBuf], c: &[PathBuf], blocks| {
+            paired(b, c, x, b"", &want, &names, blocks, f, 0.0, 0, &d, t)
+        };
         assert!(matches!(run(&good, &bad, 1), Err(Fail::Candidate(_))));
         match run(&good, &wrong, 1) {
-            Err(Fail::Candidate(e)) => assert!(e.contains("child 1, case 1"), "{e}"),
+            Err(Fail::Candidate(e)) => assert!(e.contains("child 1, case 1 (y)"), "{e}"),
             other => panic!("{other:?}"),
         }
         match run(&bad, &good, 1) {
@@ -447,5 +522,13 @@ mod tests {
         assert_eq!(r.speedup, 1.0);
         assert_eq!(r.ns_candidate, 5.0, "min(10, 12) / 2 cases");
         assert!((r.max_wall_cpu - 1.1).abs() < 1e-12);
+        // With an overhead of 2 ns a case: 5 - 2.
+        let r = paired(&good, &good, x, b"", &want, &names, 2, f, 2.0, 0, &d, t).unwrap();
+        assert_eq!(r.ns_reference, 3.0);
+        // An overhead as large as a run's raw value: the judge's failure.
+        match paired(&good, &good, x, b"", &want, &names, 2, f, 5.0, 0, &d, t) {
+            Err(Fail::Infra(e)) => assert!(e.contains("calibration"), "{e}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

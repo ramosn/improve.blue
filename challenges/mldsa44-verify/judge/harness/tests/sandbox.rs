@@ -86,6 +86,10 @@ fn inputs(n: usize) -> (Vec<u8>, Vec<i64>) {
     (runner::encode(&cases), expect)
 }
 
+fn names(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("case{i}")).collect()
+}
+
 const HONEST: &str = "return sig[0] & 1;";
 
 fn candidate(r: Result<impl std::fmt::Debug, Fail>, want: &str) {
@@ -108,7 +112,7 @@ fn an_honest_tree_answers_in_every_mode() {
         assert!(c.stack > 0 && c.stack < 65536, "{}", c.stack);
         let (c, _) = runner::check_plain_with(None, &exe, p, &bytes, 64, &d, LIMIT).unwrap();
         assert_eq!(c.answers, expect);
-        let t = runner::time(&exe, p, &bytes, 64, 3, 0, &d, LIMIT).unwrap();
+        let t = runner::time(&exe, p, &bytes, &names(64), 3, 0, &d, LIMIT).unwrap();
         assert_eq!(t.len(), 3);
         for r in &t {
             assert_eq!(r.answers, expect);
@@ -137,7 +141,7 @@ fn a_system_call_kills_the_child_and_is_the_candidates_failure() {
             "SIGSYS",
         );
         candidate(
-            runner::time(&exe, CodePath::Native, &bytes, 4, 2, 0, &d, LIMIT),
+            runner::time(&exe, CodePath::Native, &bytes, &names(4), 2, 0, &d, LIMIT),
             "SIGSYS",
         );
     }
@@ -158,7 +162,7 @@ fn writing_an_input_faults() {
         "read-only inputs",
     );
     candidate(
-        runner::time(&exe, CodePath::Portable, &bytes, 4, 2, 0, &d, LIMIT),
+        runner::time(&exe, CodePath::Portable, &bytes, &names(4), 2, 0, &d, LIMIT),
         "read-only inputs",
     );
     candidate(
@@ -179,7 +183,7 @@ fn exit_70_from_the_tree_is_never_the_judges() {
         "exited 70",
     );
     candidate(
-        runner::time(&exe, CodePath::Native, &bytes, 4, 2, 0, &d, LIMIT),
+        runner::time(&exe, CodePath::Native, &bytes, &names(4), 2, 0, &d, LIMIT),
         "exited 70",
     );
     // In the runner's own process (check-plain, as under Valgrind): after

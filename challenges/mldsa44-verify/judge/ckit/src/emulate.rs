@@ -12,7 +12,7 @@
 //! emulator never runs tree code bare: `judge/c/emubox.c` ([`LAUNCHER`])
 //! runs it under a seccomp allowlist (no new process, no signal to another,
 //! no write but to stdout and stderr, no file opened for writing, no
-//! socket, no ptrace; FIX2-NOTES.md lists every entry). setup.sh builds the
+//! socket, no ptrace; FIX-NOTES.md lists every entry). setup.sh builds the
 //! launcher and runs the reference's emulated runner under it, so a filter
 //! too tight for this host fails setup (infra), never an entrant.
 //!

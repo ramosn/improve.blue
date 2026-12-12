@@ -80,9 +80,11 @@ jobs:
       - run: scripts/ci/check-challenges.sh --shard "$SHARD/4" --skip-preflight aiken-lms --skip-preflight plutus-ml-dsa-44
         env:
           SHARD: ${{ matrix.shard }}
-  # mldsa44-verify on aarch64 (its src/aarch64/ backend and the portable path), checked and
-  # never ranked: setup, build, verify and bench on the baseline, without cb
-  # (scripts/ci/check-arm.sh). The one job on another runner image (workflows.test.sh, W4).
+  # mldsa44-verify on aarch64 (its src/aarch64/ backend natively, under Valgrind and the
+  # sanitizers, the portable path, and the x86_64 cross checks from that side), checked and never
+  # ranked: setup, build, verify and bench on the baseline, without cb (scripts/ci/check-arm.sh).
+  # Submissions' aarch64 code runs only emulated, in verify on x86_64. The one job on another
+  # runner image (workflows.test.sh, W4).
   arm:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60

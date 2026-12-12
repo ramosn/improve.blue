@@ -6,8 +6,9 @@
 #                                     [--kinds verify,workload,differential]
 #                                     [--jobs N] [--openssl PREFIX]
 #
-# Defaults: seeds 1-165, kinds verify and workload (614 cases a seed: 102
-# verify + 512 workload, so 101,310 cases), jobs = CPU count. The kind
+# Defaults: seeds 1-165, kinds verify and workload (1,126 cases a seed: 102
+# verify + 1,024 workload, so 185,790 cases; the 2026-12-11 run, 101,310
+# cases, was of the earlier 512-case workload), jobs = CPU count. The kind
 # `differential` adds verify's differential set, 10,031 cases a seed (about
 # 4 s a seed to generate): ask for it with a shorter seed range, e.g.
 # `--seeds 1-3 --kinds differential`. All messages are 32 bytes. The cases

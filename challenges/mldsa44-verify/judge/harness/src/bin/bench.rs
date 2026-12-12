@@ -41,7 +41,7 @@ fn instr(exe: &Path, path: CodePath, cases: &[MlDsaCase], tag: &str, side: &str)
     let r = runner::callgrind(exe, path, &bytes, cases.len(), &work, judge::VALGRIND_LIMIT);
     let _ = std::fs::remove_dir_all(&work);
     match r {
-        Ok(v) => v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64,
+        Ok(total) => total as f64 / cases.len().max(1) as f64,
         Err(Fail::Candidate(e)) if side == "candidate" => {
             bench_error(false, &format!("callgrind: {e}"))
         }
@@ -200,6 +200,11 @@ fn main() {
     let work = cases::workload(seed);
     let n = work.len();
     let expect: Vec<i64> = work.iter().map(|c| c.expect as i64).collect();
+    let names: Vec<String> = work
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("workload[{i}] ({})", c.what))
+        .collect();
     let bytes = runner::encode(&work.iter().map(MlDsaCase::input).collect::<Vec<_>>());
     // The runner of each path: the portable path on the portable-only build.
     let first = |native: &[PathBuf], portable: &[PathBuf], path: CodePath| -> PathBuf {
@@ -255,14 +260,32 @@ fn main() {
 
     // Timing: nothing else of the judge runs meanwhile.
     let cpu = timing_cpu();
+    // The protocol's per-case cost (two system calls, two context switches):
+    // the same protocol around the reference runner's empty function,
+    // `judge::SCORED.children` children, their least CPU time per case. Taken
+    // off both sides of both comparisons.
+    let overhead_ns = match runner::calibrate(
+        &reference[0],
+        &bytes,
+        &names,
+        judge::SCORED.children,
+        cpu,
+        &root,
+        judge::NATIVE_LIMIT,
+    ) {
+        Ok(runs) => guard::overhead(&runs, n),
+        Err(e) => bench_error(true, e.text()),
+    };
     let timed = |b: &[PathBuf], c: &[PathBuf], path: CodePath, blocks, formula| match guard::paired(
         b,
         c,
         path,
         &bytes,
         &expect,
+        &names,
         blocks,
         formula,
+        overhead_ns,
         cpu,
         &root,
         judge::NATIVE_LIMIT,
@@ -312,7 +335,8 @@ fn main() {
          \"us_per_verify\": {us:.3}, \"reference_us_per_verify\": {rus:.3}, \
          \"portable_us_per_verify\": {pus:.3}, \"reference_portable_us_per_verify\": {rpus:.3}, \
          \"portable_speedup\": {ps:.6}, \"guard\": \"{verdict}\", \
-         \"timer\": \"child CPU time (wait4)\", \"children\": {k}, \
+         \"timer\": \"child CPU time (wait4), net of the protocol's per-case overhead\", \
+         \"overhead_us\": {ovh:.4}, \"children\": {k}, \
          \"portable_children\": {pk}, \
          \"cross_block\": {cb}, \"cross_block_all\": {cba}, \
          \"rel_mad_candidate\": {rmc:.5}, \"rel_mad_reference\": {rmr:.5}, \
@@ -331,6 +355,7 @@ fn main() {
         rpus = portable.ns_reference / 1000.0,
         ps = portable.speedup,
         k = judge::SCORED.children,
+        ovh = overhead_ns / 1000.0,
         pk = judge::PORTABLE.children,
         cb = num(scored.cross_block),
         cba = num(scored.cross_block_all),

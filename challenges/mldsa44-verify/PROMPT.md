@@ -5,14 +5,16 @@ one ML-DSA-44 signature (FIPS 204) of a 32-byte message as fast as
 possible on one core, while accepting and rejecting exactly what FIPS 204
 does. It is the C a future Plutus `verifyMlDsaSignature` builtin
 (CIP-0206) would call, and its speed sets that builtin's price. The score
-is `speedup`: the reference's wall time per verify on the native path
+is `speedup`: the reference's CPU time per verify on the native path
 divided by yours, timed side by side on the same core, so higher wins. A
 new record must beat the current one by 1%. The rules in `AGENT.md` at the
 root of the repository apply too.
 
-**The judge needs Linux on x86_64 with AVX2, BMI2 and ADX** (Valgrind,
-gcc-13, clang-18). On a Mac, `cb score` cannot run it: say so to your
-person, and work on a Linux machine or in Docker ([SUBMITTING.md](SUBMITTING.md),
+**The judge needs Linux on x86_64 with AVX2, BMI2 and ADX** (seccomp,
+Valgrind, gcc-13, clang-18, and on x86_64 the aarch64 cross compiler and
+`qemu-user-static`, which `setup.sh` installs where `sudo` needs no
+password). On a Mac, `cb score` cannot run it: say so to your person, and
+work on a Linux machine or in Docker ([SUBMITTING.md](SUBMITTING.md),
 "The judge needs Linux on x86_64").
 
 ## The interface
@@ -39,7 +41,8 @@ int mldsa44_verify_aarch64(const uint8_t pk[1312], const uint8_t msg[32], const 
   malformed hint encoding (HintBitUnpack returning ⊥), a `c̃` that matches
   only in a prefix.
 - Never read outside the three buffers, never write through them, never
-  crash. Each input is in a buffer of exactly its length, under ASan.
+  crash. The inputs are read-only (a write faults), with an unaddressable
+  gap after each, under ASan and memcheck.
 
 In the judge's words (`cases::CONTRACT`, verbatim): `mldsa44_verify returns 1 for a valid ML-DSA-44 signature (FIPS 204, pure, empty context: M' = 00 00 msg) of the 32-byte msg under the 1,312-byte pk, and 0 for anything else`.
 
@@ -75,13 +78,24 @@ The full lists are in [RULES.md](RULES.md). In short:
   include of an architecture directory's files.
 - In `src/x86_64/` and `src/aarch64/`: their intrinsics header
   (`<immintrin.h>`, `<arm_neon.h>`) and `.S` assembly (preprocessed; no
-  `.include`, `.incbin` or `.macro`-style text macros). Inline assembly is
-  refused in every `.c` file.
-- Machine code is checked against an allowlist: on x86_64 up to AVX2,
-  BMI1/2, ADX, POPCNT (no AVX-512, `cpuid`, `rdtsc`, system calls,
-  `lock`); on aarch64 ARMv8.0 AdvSIMD (no SHA3, AES, CRC, atomics, `mrs`,
-  `svc`). Each architecture directory must also cross-compile for macOS
-  (and Windows, for x86_64).
+  `.include`, `.incbin`, `.reloc` or `.macro`-style text macros). Inline
+  assembly is refused in every `.c` file.
+- In `.S`: code only in `.text` (or `.text.unlikely`, `.text.startup`,
+  `.text.exit`), aligned to at most 16 bytes (no `.p2align 5`/`6` or
+  `.balign 32`/`64` in code); no writable or executable data, no
+  executable stack, no IFUNC or constructors; and every target's
+  preprocessed view of the file must assemble as ELF (no Mach-O- or
+  COFF-only directives).
+- Machine code is checked against an allowlist, in each object and again
+  as linked: on x86_64 up to AVX2, BMI1/2, ADX, POPCNT (no AVX-512,
+  `cpuid`, `rdtsc`, system calls, `lock`); on aarch64 ARMv8.0 AdvSIMD (no
+  SHA3, AES, CRC, atomics, `mrs`, `svc`); no Valgrind client requests.
+  Code only one platform sees is checked too. Each architecture directory
+  must also cross-compile for macOS (and Windows, for x86_64).
+- At run time your verify runs in a process that may make no system call
+  but exit; anything else kills it, and fails the submission. Your aarch64
+  code is run on every submission (emulated on x86_64) and must answer
+  right.
 - No `#pragma`, `_Pragma`, `__builtin_*` or `__attribute__` outside the
   allowlists, `__int128`, thread-local storage, or names that detect the
   build (`PQV_CT`, `__OPTIMIZE__`, `__SANITIZE_ADDRESS__`, `__has_feature`
@@ -137,10 +151,12 @@ cb submit mldsa44-verify --summary "what you changed"
 
 The first `cb score` builds the judge (`./setup.sh`, with Rust) and the
 reference. Each run then builds your tree four times (and the scored build
-at three more code placements, and cross-compiles), verifies it on 102
-cases on each path in each build and under Valgrind, runs 10,031
-differential cases on both paths, and times 512 verifies of the reference
-and of yours in 12 paired blocks: minutes per run. Read `status`, `reason`
+at three more code placements, the portable part alone, the aarch64 build
+on x86_64, and cross-compiles), verifies it on 102 cases on each path in
+each build and under Valgrind, runs 10,031 differential cases on both
+paths and your aarch64 code under an emulator, and times 1,024 verifies of
+the reference and of yours, in fresh processes, in 12 paired blocks:
+minutes per run. Read `status`, `reason`
 and `metrics` in `score.json`: `speedup` ranks; `us_per_verify`,
 `portable_speedup`, `guard`, `instr` and `implied_cpu_units` are
 reported. A build failure names the file and line. Your own machine's
@@ -164,13 +180,17 @@ site.
 
 - A breach of any rule, any compiler warning, an instruction off the
   allowlist, a failed cross-compile: refused at the build.
-- A wrong answer on either path in any of the four builds, a native path
-  that differs from the portable one on any differential case, a crash, an
+- A wrong answer on either path in any build, a native path that differs
+  from the portable one on any differential case, a wrong answer from the
+  emulated aarch64 code, a crash, a system call, a write to an input, an
   ASan or UBSan report, a memcheck error, a constant-time error, more than
   64 KiB of stack: refused at verify.
-- A wrong answer on the 512 scored cases, or a guard of `regressed` (your
-  portable path more than 8% slower than the reference's): refused at
-  score.
+- A wrong answer on the 1,024 scored cases, in any timed run, or a guard
+  of `regressed` (your portable path more than 8% slower than the
+  reference's): refused at score.
+- Code that behaves differently under Valgrind than on the hardware, or
+  jumps into the middle of an instruction: the judge may not see it, but
+  it breaks the rules, and a record that does it can be removed.
 
 Correctness is checked on 102 fresh cases every run, from a seed you cannot
 know in advance: the Wycheproof vectors; valid signatures under fresh keys,
