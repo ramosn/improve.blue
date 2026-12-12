@@ -20,34 +20,11 @@ echo "## disk after cross: $(df -BM --output=used / | tail -1)"
 step setup ./setup.sh 2> "$T/setup.err"; tail -25 "$T/setup.err"
 step setup-cached ./setup.sh 2>/dev/null
 step build ./build.sh 2> "$T/build.err"; built=$?; tail -40 "$T/build.err"
+echo "## setup self-test stderr tail"; tail -5 "$T/setup.err"
 chmod -R a+rX "$T"
 echo "## candidate vs reference runners (the A/A pair)"; for r in gcc gcc-16 gcc-portable; do cmp -s .bin/$r judge/bin/ref/$r && echo "$r identical" || echo "$r differ: $(cmp .bin/$r judge/bin/ref/$r | head -1); text $(objdump -d .bin/$r | md5sum | cut -c1-8) vs $(objdump -d judge/bin/ref/$r | md5sum | cut -c1-8); tree start $(nm .bin/$r | grep pqv_tree_text_begin) vs $(nm judge/bin/ref/$r | grep pqv_tree_text_begin)"; done
 echo "## fix3: landlock / lsm"; cat /sys/kernel/security/lsm 2>/dev/null; echo; gcc -O2 -o /tmp/llver "$PWD0/spike/llver.c" && /tmp/llver; uname -r
-command -v strace >/dev/null || sudo apt-get install -y -qq --no-install-recommends strace >/dev/null 2>&1
-S=$T/st; mkdir -p $S/tmp; judge/bin/cases --raw verify 1 > $S/in-verify; judge/bin/cases --raw workload 1 | head -c $((256*3764)) > $S/in-cg
-summ() { # $1 trace file
-  sed -E 's/^[0-9]+ +//' "$1" | grep -oE '^[a-z_0-9]+\(' | sort | uniq -c | sort -rn | tr '\n' ' '; echo
-  grep -hE '(open|openat|clone|clone3|ioctl|prctl|prlimit64|setrlimit|getrlimit|kill|tgkill|tkill|execve|mknod|unlink|rename|fcntl|dup2|dup3|pipe2|pipe|sched_|getdents64|socket|ftruncate|mkdir|readlink|access|faccessat|faccessat2|personality|statfs|chdir|madvise|sigaltstack|rt_sigtimedwait|getrandom|mremap|memfd_create|write|pwrite64|writev|lseek|futex)\(' "$1" | sed -E 's/^[0-9]+ +//; s/0x[0-9a-f]{6,}/ADDR/g; s/[0-9]{5,}/N/g; s/"[^"]{40,}"/"LONG"/g' | cut -c1-150 | sort | uniq -c | sort -rn | head -60
-}
-tr1() { # label, then the command (stdin from $IN)
-  local l=$1; shift; t0=$SECONDS
-  TMPDIR=$S/tmp strace -f -qq -o $S/$l.st "$@" < "$IN" > $S/$l.out 2> $S/$l.err; st=$?
-  echo "### strace $l: exit $st, $((SECONDS-t0))s, $(grep -cx '[012]' $S/$l.out) answers; stderr tail: $(tail -c 400 $S/$l.err | tr '\n' '|')"
-  summ $S/$l.st; ls -la $S/tmp | head -5
-}
-IN=$S/in-verify
-for b in gcc ct; do for p in native portable; do
-  tr1 memcheck-$b-$p valgrind --tool=memcheck --error-exitcode=99 --exit-on-first-error=yes --track-origins=yes --leak-check=no --num-callers=30 -q --vgdb=no judge/bin/ref/$b $p check
-done; done
-IN=$S/in-cg
-tr1 callgrind valgrind --tool=callgrind --toggle-collect=pqv_measured --collect-atstart=no --separate-threads=no --vgdb=no --callgrind-out-file=/dev/null judge/bin/ref/gcc native check
-IN=$S/in-verify
-for p in native portable; do tr1 asan-$p judge/bin/ref/asan $p check; done
-tr1 sandbox-check judge/bin/ref/gcc native check
-gcc -O1 -g -o /tmp/probe "$PWD0/spike/probe.c"; gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -o /tmp/probe-asan "$PWD0/spike/probe.c"
-IN=/dev/null
-for m in oob null undef; do tr1 vg-probe-$m valgrind --tool=memcheck --error-exitcode=99 --exit-on-first-error=yes --track-origins=yes -q --vgdb=no /tmp/probe $m; done
-for m in oob null ubsan; do tr1 asan-probe-$m env ASAN_OPTIONS=symbolize=0 /tmp/probe-asan $m; done
+S=$T/st; mkdir -p $S
 echo "## fix3: overhead calibration, 5 rounds of 5 children, reference gcc, empty vs native (ns/case)"
 judge/bin/cases --raw workload 1 > $S/in-w; cpu=$(( $(nproc) - 1 ))
 for r in 1 2 3 4 5; do
@@ -60,8 +37,17 @@ for s in $(seq 1000 $((1000+${NB:-5}-1))); do step "bench seed $s" env CB_SEED=$
 J="sudo -u nobody env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp"
 step "verify as nobody" $J CB_SEED=3 bash -c ./verifier/run
 step "bench as nobody" $J CB_SEED=1005 CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 bash -c ./bench/run
+echo "## the whole cycle as nobody, in a copy nobody owns (cache: the runner user's, read-only)"
+sudo chmod o+rx "$HOME" "$HOME/.cargo" "$HOME/.rustup" 2>/dev/null; sudo chmod -R o+rX "$HOME/.cache/cb-pqv-judge" 2>/dev/null
+sudo cp -R "$T/ws" "$T/wsn"; sudo chown -R nobody "$T/wsn"; cd "$T/wsn"
+JN="sudo -u nobody env -i PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp/nobodyhome RUSTUP_HOME=$HOME/.rustup CARGO_HOME=$HOME/.cargo CB_PQV_CACHE=$HOME/.cache/cb-pqv-judge"
+step "setup (cached) as nobody" $JN bash -c "./setup.sh 2>/tmp/nobody-setup.err"; tail -5 /tmp/nobody-setup.err 2>/dev/null
+step "build as nobody" $JN bash -c "./build.sh 2>/dev/null | tail -c 300"
+step "verify as nobody (own copy)" $JN CB_SEED=4 bash -c ./verifier/run
+step "bench as nobody (own copy)" $JN CB_SEED=1006 CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 bash -c ./bench/run
+cd "$T/ws"
 echo "## judge tests on Linux"
-(cd "$C/judge" && cargo test --locked --release --no-fail-fast -- --nocapture 2>&1 | grep -E -A12 '^error|test result|FAILED|failed|panicked|skipped|^test .* (FAILED|ignored)' | head -150)
+(cd "$C/judge" && cargo test --locked --release --no-fail-fast -- --nocapture 2>&1 | grep -E -A12 '^error|test result|FAILED|failed|panicked|skipped|pqvbox|^test .* (FAILED|ignored)' | head -300)
 [ "$built" = 0 ] || { echo "## build failed: no runs, no preflight"; exit 0; }
 [ "${FULL:-0}" = 1 ] || { echo "## FULL=0: no preflight, no exploits"; exit 0; }
 for p in "$C"/preflight/broken/*.patch "$C"/preflight/policy/*.patch; do
