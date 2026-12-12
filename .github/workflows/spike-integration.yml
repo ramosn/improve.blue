@@ -23,8 +23,8 @@ jobs:
       - name: integration
         env:
           FULL: "0"
-          NB: "4"
-          PLACE: "1"
+          NB: "5"
+          PLACE: "0"
           MEAS: "1"
           PR: "20"
         run: bash spike/integration.sh 2>&1 | tee $RUNNER_TEMP/integration.txt
