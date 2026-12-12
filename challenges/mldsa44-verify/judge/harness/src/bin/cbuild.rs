@@ -1,6 +1,7 @@
 //! `build.sh`: the only step that compiles submission bytes.
 //!
-//!   cbuild               candidate/src -> .bin/{gcc,clang,asan,ct,gcc-16,gcc-32,gcc-48}
+//!   cbuild               candidate/src -> .bin/{gcc,clang,asan,ct,gcc-16,gcc-32,gcc-48,
+//!                        gcc-portable,gcc-aarch64} (gcc-aarch64 on an x86_64 judge only)
 //!   cbuild <src> <out>   another tree (setup.sh builds the reference)
 //!
 //! Run from the challenge directory. The source policy first (nothing is

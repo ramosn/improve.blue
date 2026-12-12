@@ -17,9 +17,14 @@
 //! and the constant-time check (the ct build under memcheck, inputs
 //! undefined), each on each path; the stack limit on each path.
 //!
-//! Natively every run is sandboxed by the runner (judge/c/runner.c): the
-//! inputs read-only, the tree's code in a child that may make no system
-//! call but exit.
+//! Natively every run is sandboxed by the runner (judge/c/runner.c): one
+//! case at a time in the child's address space, the inputs read-only, the
+//! tree's code in a child that may make no system call but its protocol's
+//! read and write, and exit. The runs in one process (the sanitizer build,
+//! memcheck, the constant-time check, the emulated aarch64 path) run inside
+//! the judge's launcher (ckit::launcher). No message quotes what such a run
+//! printed: ckit::diag.
+use ckit::diag::Tree;
 use ckit::runner::{self, Checked, CodePath, Fail};
 use ckit::{policy, toolchain};
 use harness::cases::{self, MlDsaCase};
@@ -97,7 +102,7 @@ fn build_name(path: CodePath) -> &'static str {
 fn reference_agrees(bin: &Path, cases: &[MlDsaCase], names: &[String], bytes: &[u8], root: &Path) {
     for path in CodePath::BOTH {
         let exe = scored_runner(bin, path);
-        match runner::check(&exe, path, bytes, cases.len(), root, judge::NATIVE_LIMIT) {
+        match runner::check(&exe, path, bytes, names, root, judge::NATIVE_LIMIT) {
             Ok(c) => {
                 if let Some(w) = first_wrong(cases, names, &c.answers) {
                     verdict(
@@ -135,6 +140,8 @@ fn main() {
 
     let bin = root.join(judge::CANDIDATE_BIN);
     let exe = |r: &str| bin.join(r);
+    // The tree's files: the only places a tool's report may name.
+    let tree = Tree::of(&root.join(judge::CANDIDATE_SRC));
     // The paths: native too when the scored build defines the native entry,
     // and every build must say the same.
     let entry = run_or_die(
@@ -180,7 +187,7 @@ fn main() {
                 &scored_runner(&bin, p),
                 p,
                 &bytes,
-                n,
+                &case_names,
                 &root,
                 judge::NATIVE_LIMIT,
             ),
@@ -196,7 +203,7 @@ fn main() {
                 &exe("gcc"),
                 CodePath::Portable,
                 &bytes,
-                n,
+                &case_names,
                 &root,
                 judge::NATIVE_LIMIT,
             ),
@@ -210,7 +217,14 @@ fn main() {
         let exe = scored_runner(&bin, p);
         let c = run_or_die(
             &format!("differential, {} build, {p} path", build_name(p)),
-            runner::check(&exe, p, &diff_bytes, diff.len(), &root, judge::NATIVE_LIMIT),
+            runner::check(
+                &exe,
+                p,
+                &diff_bytes,
+                &diff_names,
+                &root,
+                judge::NATIVE_LIMIT,
+            ),
         );
         answers.push(c.answers);
     }
@@ -223,28 +237,59 @@ fn main() {
         checked(
             "clang build",
             p,
-            runner::check(&exe("clang"), p, &bytes, n, &root, judge::NATIVE_LIMIT),
+            runner::check(
+                &exe("clang"),
+                p,
+                &bytes,
+                &case_names,
+                &root,
+                judge::NATIVE_LIMIT,
+            ),
         );
     }
     for &p in &paths {
         checked(
             "ASan + UBSan build",
             p,
-            runner::check(&exe("asan"), p, &bytes, n, &root, judge::NATIVE_LIMIT),
+            runner::check_asan(
+                &root,
+                &exe("asan"),
+                p,
+                &bytes,
+                &case_names,
+                &tree,
+                judge::NATIVE_LIMIT,
+            ),
         );
     }
     for &p in &paths {
         checked(
             "memcheck (gcc build)",
             p,
-            runner::memcheck(&exe("gcc"), p, &bytes, n, &root, judge::VALGRIND_LIMIT),
+            runner::memcheck(
+                &root,
+                &exe("gcc"),
+                p,
+                &bytes,
+                &case_names,
+                &tree,
+                judge::VALGRIND_LIMIT,
+            ),
         );
     }
     for &p in &paths {
         checked(
             "constant time (inputs undefined under memcheck; RULES.md option B)",
             p,
-            runner::memcheck(&exe("ct"), p, &bytes, n, &root, judge::VALGRIND_LIMIT),
+            runner::memcheck(
+                &root,
+                &exe("ct"),
+                p,
+                &bytes,
+                &case_names,
+                &tree,
+                judge::VALGRIND_LIMIT,
+            ),
         );
     }
     for &(p, s) in &stacks {
@@ -274,7 +319,7 @@ fn main() {
             let what = format!("aarch64 native path, emulated, {what}");
             let got = run_or_die(
                 &what,
-                ckit::emulate::check(&exe, b, cs.len(), &root, judge::VALGRIND_LIMIT),
+                ckit::emulate::check(&exe, b, ns, &root, judge::VALGRIND_LIMIT),
             );
             if let Some(w) = first_wrong(cs, ns, &got) {
                 verdict(false, false, &format!("{what}: {w}"));

@@ -35,11 +35,16 @@ use harness::judge::{self, bench_error, json_str};
 use std::path::{Path, PathBuf};
 
 /// Callgrind's mean instructions per verify of `exe` on `path`.
-fn instr(exe: &Path, path: CodePath, cases: &[MlDsaCase], tag: &str, side: &str) -> f64 {
+fn instr(
+    root: &Path,
+    exe: &Path,
+    path: CodePath,
+    cases: &[MlDsaCase],
+    names: &[String],
+    side: &str,
+) -> f64 {
     let bytes = runner::encode(&cases.iter().map(MlDsaCase::input).collect::<Vec<_>>());
-    let work = judge::scratch(tag);
-    let r = runner::callgrind(exe, path, &bytes, cases.len(), &work, judge::VALGRIND_LIMIT);
-    let _ = std::fs::remove_dir_all(&work);
+    let r = runner::callgrind(root, exe, path, &bytes, names, judge::VALGRIND_LIMIT);
     match r {
         Ok(total) => total as f64 / cases.len().max(1) as f64,
         Err(Fail::Candidate(e)) if side == "candidate" => {
@@ -64,7 +69,7 @@ fn first_wrong(work: &[MlDsaCase], got: &[i64]) -> Option<String> {
 }
 
 /// `implied_cpu_units` (SCORING.md, a projection, never ranked): Plutus's
-/// Ed25519 intercept scaled by the candidate's wall time per verify over
+/// Ed25519 intercept scaled by the candidate's CPU time per verify over
 /// libsodium's Ed25519 verify, both timed on this machine in this session.
 /// Returns the JSON values of ed25519_us_per_verify, implied_cpu_units and
 /// implied_cpu_units_note (null where they cannot be measured).
@@ -218,7 +223,7 @@ fn main() {
     // not scored. (Every timed run's answers are checked again.)
     for path in CodePath::BOTH {
         let exe = first(&reference, &reference_portable, path);
-        match runner::check(&exe, path, &bytes, n, &root, judge::NATIVE_LIMIT) {
+        match runner::check(&exe, path, &bytes, &names, &root, judge::NATIVE_LIMIT) {
             Ok(c) => {
                 if let Some(w) = first_wrong(&work, &c.answers) {
                     bench_error(
@@ -238,7 +243,7 @@ fn main() {
     }
     for path in CodePath::BOTH {
         let exe = first(&candidate, &candidate_portable, path);
-        match runner::check(&exe, path, &bytes, n, &root, judge::NATIVE_LIMIT) {
+        match runner::check(&exe, path, &bytes, &names, &root, judge::NATIVE_LIMIT) {
             Ok(c) => {
                 if let Some(w) = first_wrong(&work, &c.answers) {
                     bench_error(false, &format!("{path} path: {w}"));
@@ -255,8 +260,23 @@ fn main() {
     };
 
     let cg = &work[..judge::CALLGRIND_CASES.min(n)];
-    let instr_c = instr(&candidate[0], CodePath::Native, cg, "cg-cand", "candidate");
-    let instr_r = instr(&reference[0], CodePath::Native, cg, "cg-ref", "reference");
+    let cg_names = &names[..cg.len()];
+    let instr_c = instr(
+        &root,
+        &candidate[0],
+        CodePath::Native,
+        cg,
+        cg_names,
+        "candidate",
+    );
+    let instr_r = instr(
+        &root,
+        &reference[0],
+        CodePath::Native,
+        cg,
+        cg_names,
+        "reference",
+    );
 
     // Timing: nothing else of the judge runs meanwhile.
     let cpu = timing_cpu();

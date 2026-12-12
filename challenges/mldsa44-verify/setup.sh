@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Builds the frozen judge once per source hash into a shared cache and
 # installs it in judge/bin/: the Rust binaries (cbuild, verify, bench, cases),
-# the Ed25519 calibration timer (ed25519-time, against libsodium) and the
-# reference's runners (judge/bin/ref/{gcc,clang,asan,ct} and the scored
-# runner's other layout phases gcc-16, gcc-32, gcc-48, and the portable-only
-# gcc-portable, built from reference/src by cbuild). Nothing from candidate/
-# is built here.
+# the Ed25519 calibration timer (ed25519-time, against libsodium), the
+# judge's launcher (pqvbox, from judge/c/pqvbox.c: every run of tree code
+# outside the runner's own sandbox goes through it) and the reference's
+# runners (judge/bin/ref/{gcc,clang,asan,ct} and the scored runner's other
+# layout phases gcc-16, gcc-32, gcc-48, the portable-only gcc-portable and,
+# on x86_64, the static aarch64 gcc-aarch64, built from reference/src by
+# cbuild). Nothing from candidate/ is built here. Then, every run, the
+# launcher's self-test: the reference under each of its profiles.
 #
 # stdout: exactly one JSON object,
 #   {"ok": true, "judge": "<key>", "cached": true|false, "secs": <n>}
@@ -20,7 +23,7 @@ set -uo pipefail
 exec 3>&1 1>&2 # fd 3 is the only way to stdout
 start=$(date +%s)
 BINS="cbuild verify bench cases"
-EXTRA="ed25519-time"
+EXTRA="ed25519-time pqvbox"
 RUNNERS="gcc clang asan ct gcc-16 gcc-32 gcc-48 gcc-portable" # ckit::toolchain::outputs
 tmp=""
 
@@ -72,14 +75,14 @@ for var in $(compgen -v CARGO_PROFILE_); do unset "$var"; done
 [ "$(uname -s)" = Linux ] ||
     fail "the mldsa44-verify judge runs on Linux only (gcc-13, clang-18, Valgrind, GNU binutils); this is $(uname -s)"
 # The other architecture's tools (cbuild, ckit::emulate): on x86_64 the
-# static aarch64 build, the emulator verify runs its native path under, and
-# the launcher that sandboxes it (judge/c/emubox.c); on aarch64 a
-# disassembler for the x86_64 cross objects.
+# static aarch64 build and the emulator verify runs its native path under
+# (inside the launcher's qemu profile); on aarch64 a disassembler for the
+# x86_64 cross objects.
 case "$(uname -m)" in
 x86_64)
     CROSS="aarch64-linux-gnu-gcc-13 aarch64-linux-gnu-objdump qemu-aarch64-static"
     PKGS="gcc-13-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static"
-    EXTRA="$EXTRA emubox" RUNNERS="$RUNNERS gcc-aarch64"
+    RUNNERS="$RUNNERS gcc-aarch64"
     ;;
 *) CROSS="x86_64-linux-gnu-objdump" PKGS="binutils-x86-64-linux-gnu" ;;
 esac
@@ -216,10 +219,8 @@ if [ "$cached" = false ]; then
         chmod 755 "$tmp/bin/ed25519-time" ||
         fail "cannot build judge/c/ed25519_time.c against libsodium (see stderr)"
     "$tmp/bin/ed25519-time" 1 >/dev/null || fail "ed25519-time does not run (see stderr)"
-    case "$EXTRA" in *emubox*)
-        gcc-13 -std=c99 -O2 -Wall -Wextra -Werror judge/c/emubox.c -o "$tmp/bin/emubox" &&
-            chmod 755 "$tmp/bin/emubox" || fail "cannot build judge/c/emubox.c (see stderr)" ;;
-    esac
+    gcc-13 -std=c99 -O2 -Wall -Wextra -Werror judge/c/pqvbox.c -o "$tmp/bin/pqvbox" &&
+        chmod 755 "$tmp/bin/pqvbox" || fail "cannot build judge/c/pqvbox.c (see stderr)"
     # The reference's runners: the same build (policy, flags, object checks)
     # a candidate gets, from reference/src.
     mkdir "$tmp/bin/ref" || fail "cannot create $tmp/bin/ref"
@@ -262,17 +263,62 @@ for r in $RUNNERS; do
         mv -f "judge/bin/ref/$r.tmp.$$" "judge/bin/ref/$r" || fail "cannot install ref/$r into judge/bin"
 done
 
-# The emulated run's self-test (x86_64): the reference's aarch64 native path
-# under the launcher's filter gives the host reference's portable answers on
-# the verify cases, so a filter too tight for this host is the judge's
-# failure here, never an entrant's at verify.
-case "$EXTRA" in *emubox*)
-    want=$(judge/bin/cases --raw verify 1 | judge/bin/ref/gcc portable check | grep -x '[01]') &&
-        got=$(judge/bin/cases --raw verify 1 |
-            judge/bin/emubox /usr/bin/qemu-aarch64-static judge/bin/ref/gcc-aarch64 native check-plain | grep -x '[01]') &&
-        [ -n "$want" ] && [ "$got" = "$want" ] ||
-        fail "the emulated aarch64 run of the reference failed under judge/bin/emubox's filter on this host (see stderr)" ;;
+# The launcher's self-test: the reference under each profile, on the first
+# eight verify cases, must give the answers of its own sandboxed run, so a
+# filter (or Landlock rule) too tight for this host is the judge's failure
+# here, never an entrant's at verify or bench. The asan profile wants an
+# absolute program path.
+ref=$here/judge/bin/ref
+st_dir=$(mktemp -d) || fail "mktemp -d failed"
+selftest() { # $1: what failed; the rest: the self-test
+    what=$1
+    shift
+    "$@" || {
+        rm -rf "$st_dir"
+        fail "$what"
+    }
+}
+answers() { grep -x '[012]' "$1" | tr '\n' ' '; }
+judge/bin/cases --raw verify 1 >"$st_dir/all" &&
+    head -c $((3764 * 8)) "$st_dir/all" >"$st_dir/cases" ||
+    selftest "cannot write the self-test's cases" false
+for path in native portable; do
+    "$ref/gcc" $path check <"$st_dir/cases" >"$st_dir/want" ||
+        selftest "the reference's sandboxed check ($path) failed on this host (see stderr)" false
+    want=$(answers "$st_dir/want")
+    [ -n "$want" ] || selftest "the reference's sandboxed check ($path) gave no answers" false
+    judge/bin/pqvbox asan "$ref/asan" $path check <"$st_dir/cases" >"$st_dir/got" &&
+        [ "$(answers "$st_dir/got")" = "$want" ] ||
+        selftest "the reference's sanitizer build ($path) failed under judge/bin/pqvbox's asan profile on this host (see stderr)" false
+    for tool in memcheck ct callgrind; do
+        case $tool in
+        memcheck) args="--tool=memcheck --error-exitcode=99 -q $ref/gcc" ;;
+        ct) args="--tool=memcheck --error-exitcode=99 --track-origins=yes -q $ref/ct" ;;
+        callgrind) args="--tool=callgrind --toggle-collect=pqv_measured --collect-atstart=no --callgrind-out-file=/dev/null $ref/gcc" ;;
+        esac
+        mkdir -m 700 "$st_dir/vg" || selftest "cannot make a scratch directory" false
+        # Valgrind's log (the launcher's fd 3) is the run's stderr.
+        # shellcheck disable=SC2086 # $args: words
+        if ! judge/bin/pqvbox valgrind "$st_dir/vg" $args $path check \
+            <"$st_dir/cases" >"$st_dir/got" 2>"$st_dir/log" ||
+            [ "$(answers "$st_dir/got")" != "$want" ] ||
+            { [ $tool = callgrind ] &&
+                [ "$(grep -c '^==[0-9]*== Collected : [0-9][0-9]*$' "$st_dir/log")" != 1 ]; }; then
+            cat "$st_dir/log" >&2
+            selftest "the reference under Valgrind ($tool, $path) failed under judge/bin/pqvbox's valgrind profile on this host (see stderr)" false
+        fi
+        rm -rf "$st_dir/vg"
+    done
+done
+case "$RUNNERS" in *gcc-aarch64*)
+    "$ref/gcc" portable check <"$st_dir/cases" >"$st_dir/want" &&
+        judge/bin/pqvbox qemu "$ref/gcc-aarch64" native check-plain <"$st_dir/cases" >"$st_dir/got" &&
+        [ -n "$(answers "$st_dir/want")" ] &&
+        [ "$(answers "$st_dir/got")" = "$(answers "$st_dir/want")" ] ||
+        selftest "the emulated aarch64 run of the reference failed under judge/bin/pqvbox's qemu profile on this host (see stderr)" false
+    ;;
 esac
+rm -rf "$st_dir"
 
 secs=$(($(date +%s) - start))
 printf '{"ok": true, "judge": "%s", "cached": %s, "secs": %s}\n' "$key" "$cached" "$secs" >&3

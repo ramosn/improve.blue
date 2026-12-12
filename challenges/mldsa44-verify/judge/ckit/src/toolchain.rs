@@ -3,7 +3,8 @@
 //!
 //! | runner  | compiler | flags                                            | used for |
 //! |---------|----------|--------------------------------------------------|----------|
-//! | `gcc`   | gcc-13   | [`common_flags`]                                 | answers, memcheck, stack, Callgrind, wall time |
+//! | `gcc`   | gcc-13   | [`common_flags`]                                 | answers, memcheck, stack, Callgrind, the scored CPU time (also linked as `gcc-16`, `gcc-32`, `gcc-48`: the layout phases) |
+//! | `gcc-portable` | gcc-13 | [`common_flags`], the portable units only | the portable path's answers and the portable guard's CPU time |
 //! | `clang` | clang-18 | [`common_flags`]                                 | answers (a second compiler) |
 //! | `asan`  | gcc-13   | `-O1 -g -fstack-clash-protection -fsanitize=address,undefined -fno-sanitize-recover=all` | answers under the sanitizers |
 //! | `ct`    | gcc-13   | [`common_flags`], `-g -DPQV_CT`                  | the constant-time check |
@@ -17,14 +18,16 @@
 //! through the same compiler (and `-Wa,--noexecstack`). The other
 //! architecture's directory is never linked into a host runner: it is
 //! policy-scanned and cross-compiled for each of its platforms
-//! ([`cross_check`]), its objects disassembled, and on an x86_64 judge it is
-//! also built, with the portable units, into the emulated runner.
+//! ([`cross_check`]), its ELF objects disassembled, and on an x86_64 judge it
+//! is also built, with the portable units, into the emulated runner.
 //!
 //! **Checks, in order.** Cross-compilation of every architecture directory
 //! for [`CROSS_TARGETS`], with the preprocessed pass of the policy for every
 //! target over that directory's units and the portable units (so code only
-//! one platform or compiler sees is scanned) and the machine-code check of
-//! every cross object. Every host unit preprocessed under each build
+//! one platform or compiler sees is scanned), the machine-code check of
+//! every cross ELF object (a `.S` of every target assembled as ELF), and the
+//! C of every non-ELF target (macOS, Windows) the same tokens as the Linux
+//! target of its architecture ([`cross_same_code`]). Every host unit preprocessed under each build
 //! ([`scan_build`]): the preprocessed pass of the policy, and the `gcc`,
 //! `asan` and `ct` builds must see the same tokens from the tree
 //! ([`SAME_CODE`], [`policy::first_difference`]); the `clang` build is not
@@ -620,12 +623,94 @@ pub fn objdump_for(arch: &'static str) -> String {
     Tools::cross(arch).objdump
 }
 
+/// The tree's tokens of a cross target's preprocessed C, as the same-code
+/// check compares them: on Windows, mldsa-native's `MLD_SYSV_ABI`
+/// (`__attribute__((sysv_abi))`, the System V convention for calls into the
+/// x86_64 assembly) taken out, the one difference the baseline's C has
+/// between a non-ELF target and the Linux target of its architecture.
+pub fn normalise_target(triple: &str, toks: &[policy::Tok]) -> Vec<policy::Tok> {
+    const SYSV: [&str; 6] = ["__attribute__", "(", "(", "sysv_abi", ")", ")"];
+    if !triple.contains("windows") {
+        return toks.to_vec();
+    }
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if toks.len() - i >= SYSV.len() && SYSV.iter().zip(&toks[i..]).all(|(w, t)| t.text == *w) {
+            i += SYSV.len();
+        } else {
+            out.push(toks[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// One cross target's preprocessed C unit, for [`cross_same_code`]: the
+/// architecture, the triple, the view (extra flags), the unit and the tree's
+/// tokens.
+pub type TargetTokens<'a> = (&'a str, &'a str, Vec<String>, PathBuf, Vec<policy::Tok>);
+
+/// The tree's tokens of `cc -E` output `text`, file names relative to
+/// `src` (`prefix` is `src/`).
+fn relative_tokens(text: &str, prefix: &str) -> Vec<policy::Tok> {
+    let mut t = policy::tree_tokens(text, |f: &str| f.starts_with(prefix));
+    for tok in &mut t {
+        if let Some(rel) = tok.file.strip_prefix(prefix) {
+            tok.file = collapse(rel);
+        }
+    }
+    t
+}
+
+/// Every C unit a non-ELF target (macOS, Windows) compiles must be the same
+/// code as for the Linux target of its architecture: those targets' objects
+/// are not disassembled, so C that only they see would escape the machine
+/// check (an intrinsic builtin behind `__APPLE__`, say). `tokens` holds, per
+/// (triple, view, unit), the tree's tokens; each non-ELF entry is compared
+/// with the Linux one of the same view after [`normalise_target`].
+pub fn cross_same_code(tokens: &[TargetTokens]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (arch, triple, view, rel, t) in tokens.iter().filter(|e| !e.1.contains("linux")) {
+        let linux = linux_triple(arch);
+        let Some(base) = tokens
+            .iter()
+            .find(|e| e.1 == linux && e.2 == *view && e.3 == *rel)
+        else {
+            problems.push(format!(
+                "judge: no {linux} tokens of {} to compare {triple}'s with",
+                rel.display()
+            ));
+            continue;
+        };
+        let tag = if view.is_empty() {
+            triple.to_string()
+        } else {
+            format!("{triple} ({})", view.join(" "))
+        };
+        if let Some(d) = policy::first_difference(
+            linux,
+            &normalise_target(linux, &base.4),
+            &tag,
+            &normalise_target(triple, t),
+        ) {
+            problems.push(format!(
+                "{d} [unit {}; C that only macOS or Windows compiles is never disassembled, so \
+                 every target must compile the same C as Linux]",
+                rel.display()
+            ));
+        }
+    }
+    problems
+}
+
 /// For each of [`CROSS_TARGETS`]: the preprocessed pass of the policy over
 /// the portable units and the units of that target's architecture directory
 /// (clang-18, cross, so code that only one platform or only clang sees is
 /// scanned too; [`target_attributes`]), then that directory's units
 /// compiled to objects and each object's machine code checked
-/// ([`crate::machine`], with [`objdump_for`]).
+/// ([`crate::machine`], with [`objdump_for`]). The C units of the non-ELF
+/// targets must preprocess to the Linux target's tokens ([`cross_same_code`]).
 pub fn cross_check(
     kit: &Kit,
     src: &Path,
@@ -648,6 +733,7 @@ pub fn cross_check(
         })
         .collect();
     let mut n = 0;
+    let mut tokens: Vec<TargetTokens> = Vec::new();
     for (k, (arch, triple)) in CROSS_TARGETS.iter().enumerate() {
         let dir: Vec<Unit> = report
             .arch(arch)
@@ -665,11 +751,19 @@ pub fn cross_check(
                 e.replace(&prefix, "")
             )
         };
+        // The views compared: every non-ELF target's, and the Linux target's
+        // for each of them (preprocessed for the comparison only where the
+        // Linux target does not scan that view itself).
+        let all_views: &[&[&str]] = &[&[], &["-U__clang__"]];
         for (u, view) in portable
             .iter()
             .chain(&dir)
-            .flat_map(|u| cross_views(triple, arch).iter().map(move |v| (u, *v)))
+            .flat_map(|u| all_views.iter().map(move |v| (u, *v)))
         {
+            let scanned = cross_views(triple, arch).contains(&view);
+            if !scanned && (u.asm || !triple.contains("linux")) {
+                continue;
+            }
             let mut e = cross_flags(arch, triple, &stub, u.part, u.asm);
             e.extend(view.iter().map(|x| x.to_string()));
             e.extend([
@@ -686,6 +780,18 @@ pub fn cross_check(
             match step(CLANG, &e, src) {
                 Ok(o) => {
                     let text = String::from_utf8_lossy(&o.stdout);
+                    if !u.asm {
+                        tokens.push((
+                            arch,
+                            triple,
+                            view.iter().map(|x| x.to_string()).collect(),
+                            u.rel.clone(),
+                            relative_tokens(&text, &prefix),
+                        ));
+                    }
+                    if !scanned {
+                        continue;
+                    }
                     problems.extend(
                         scan_text_with(u, &text, &inside, target_attributes(triple))
                             .into_iter()
@@ -741,6 +847,7 @@ pub fn cross_check(
             }
         }
     }
+    problems.extend(cross_same_code(&tokens));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -2231,6 +2338,62 @@ Program Headers:
     }
 
     /// Needs clang-18 and the objdumps (Linux judges); elsewhere says so.
+    #[test]
+    fn non_elf_targets_must_compile_the_linux_targets_c() {
+        let tok = |t: &str| policy::Tok {
+            file: "x86_64/verify.c".into(),
+            line: 3,
+            text: t.into(),
+        };
+        let toks = |s: &str| s.split(' ').map(tok).collect::<Vec<_>>();
+        let linux = toks("int f ( void ) { return 0 ; }");
+        // Windows: MLD_SYSV_ABI's attribute is the one difference allowed.
+        let win = toks("int __attribute__ ( ( sysv_abi ) ) f ( void ) { return 0 ; }");
+        assert_eq!(normalise_target("x86_64-windows-gnu", &win), linux);
+        assert_eq!(normalise_target("x86_64-linux-gnu", &win), win);
+        // ...and only on Windows.
+        let mac_sysv = toks("int __attribute__ ( ( sysv_abi ) ) f ( void ) { return 0 ; }");
+        // An intrinsic only macOS sees.
+        let mac = toks("int f ( void ) { ( void ) __builtin_ia32_rdtsc ( ) ; return 0 ; }");
+        let rel = PathBuf::from("x86_64/verify.c");
+        let e = |arch, triple, view: &[&str], t: &Vec<policy::Tok>| {
+            (
+                arch,
+                triple,
+                view.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                rel.clone(),
+                t.clone(),
+            )
+        };
+        let ok = vec![
+            e("x86_64", "x86_64-linux-gnu", &[], &linux),
+            e("x86_64", "x86_64-linux-gnu", &["-U__clang__"], &linux),
+            e("x86_64", "x86_64-windows-gnu", &[], &win),
+            e("x86_64", "x86_64-windows-gnu", &["-U__clang__"], &win),
+            e("x86_64", "x86_64-apple-darwin", &[], &linux),
+        ];
+        assert!(
+            cross_same_code(&ok).is_empty(),
+            "{:?}",
+            cross_same_code(&ok)
+        );
+        for bad in [
+            e("x86_64", "x86_64-apple-darwin", &[], &mac),
+            e("x86_64", "x86_64-apple-darwin", &["-U__clang__"], &mac),
+            e("x86_64", "x86_64-apple-darwin", &[], &mac_sysv),
+        ] {
+            let mut v = ok.clone();
+            v.push(bad);
+            let p = cross_same_code(&v);
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert!(p[0].contains("x86_64/verify.c:3"), "{p:?}");
+            assert!(p[0].contains("x86_64-apple-darwin"), "{p:?}");
+        }
+        // A non-ELF view without its Linux counterpart is the judge's bug.
+        let lone = vec![e("aarch64", "aarch64-apple-darwin", &[], &linux)];
+        assert!(cross_same_code(&lone)[0].starts_with("judge:"));
+    }
+
     #[test]
     fn non_elf_assembly_is_checked_as_elf() {
         let arch = host_arch();

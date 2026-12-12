@@ -2,14 +2,17 @@
 //! here with the judge's compiler and none of the build's static checks (so
 //! a tree can call libc, as tree code that finds libc through the runner
 //! could): whatever such a tree does inside the sandboxed child is the
-//! candidate's failure, never the judge's, and a system call kills it.
-//! Linux only, with gcc-13 and Valgrind's headers (as setup.sh requires).
+//! candidate's failure, never the judge's, and a system call outside the
+//! protocol kills it. One case at a time: while the tree runs on a case, no
+//! other case's bytes are anywhere in the child's memory (nor any case's in
+//! the supervisor's). Linux only, with gcc-13 and Valgrind's headers (as
+//! setup.sh requires).
 #![cfg(target_os = "linux")]
 
 use ckit::runner::{self, CodePath, Fail, Input};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -74,14 +77,24 @@ fn build(tag: &str, body: &str) -> Option<PathBuf> {
     }
 }
 
+/// The marker each case carries in its signature (bytes 100..), so a scan
+/// of memory can say which cases are there.
+const MARK: &[u8] = b"PQVCASEMARK";
+
+fn case(i: usize) -> Input {
+    let mut sig = vec![(i % 2) as u8; 2420];
+    let mut m = MARK.to_vec();
+    m.extend(format!("{i:05}").bytes());
+    sig[100..100 + m.len()].copy_from_slice(&m);
+    Input {
+        pk: vec![i as u8; 1312],
+        msg: vec![3; 32],
+        sig,
+    }
+}
+
 fn inputs(n: usize) -> (Vec<u8>, Vec<i64>) {
-    let cases: Vec<Input> = (0..n)
-        .map(|i| Input {
-            pk: vec![i as u8; 1312],
-            msg: vec![3; 32],
-            sig: vec![(i % 2) as u8; 2420],
-        })
-        .collect();
+    let cases: Vec<Input> = (0..n).map(case).collect();
     let expect = (0..n).map(|i| (i % 2) as i64).collect();
     (runner::encode(&cases), expect)
 }
@@ -106,25 +119,30 @@ fn an_honest_tree_answers_in_every_mode() {
     };
     let (bytes, expect) = inputs(64);
     let d = std::env::temp_dir();
+    let n = names(64);
     for p in CodePath::BOTH {
-        let c = runner::check(&exe, p, &bytes, 64, &d, LIMIT).unwrap();
+        let c = runner::check(&exe, p, &bytes, &n, &d, LIMIT).unwrap();
         assert_eq!(c.answers, expect);
         assert!(c.stack > 0 && c.stack < 65536, "{}", c.stack);
-        let (c, _) = runner::check_plain_with(None, &exe, p, &bytes, 64, &d, LIMIT).unwrap();
+        let c = runner::check_plain_bare(&exe, p, &bytes, &n, &d, LIMIT).unwrap();
         assert_eq!(c.answers, expect);
-        let t = runner::time(&exe, p, &bytes, &names(64), 3, 0, &d, LIMIT).unwrap();
+        let t = runner::time(&exe, p, &bytes, &n, 3, 0, &d, LIMIT).unwrap();
         assert_eq!(t.len(), 3);
         for r in &t {
             assert_eq!(r.answers, expect);
             assert!(r.cpu_ns > 0 && r.wall_ns > 0);
         }
     }
+    // The calibration's empty function: the same protocol, answers 0.
+    let t = runner::calibrate(&exe, &bytes, &n, 2, 0, &d, LIMIT).unwrap();
+    assert!(t.iter().all(|r| r.answers.iter().all(|&a| a == 0)));
 }
 
 #[test]
 fn a_system_call_kills_the_child_and_is_the_candidates_failure() {
     let d = std::env::temp_dir();
     let (bytes, _) = inputs(4);
+    let n = names(4);
     for (tag, body) in [
         ("getpid", "return (int)syscall(SYS_getpid) & 1;"),
         ("getpid-libc", "return getpid() & 1;"),
@@ -132,18 +150,60 @@ fn a_system_call_kills_the_child_and_is_the_candidates_failure() {
             "thread",
             "pthread_t t; return pthread_create(&t, NULL, (void *(*)(void *))abort, NULL);",
         ),
+        // read and write are the protocol's, on its two descriptors only.
+        ("read0", "char b; return (int)read(0, &b, 1) & 1;"),
+        ("write2", "return (int)write(2, \"x\", 1) & 1;"),
     ] {
         let Some(exe) = build(tag, body) else {
             return;
         };
         candidate(
-            runner::check(&exe, CodePath::Native, &bytes, 4, &d, LIMIT),
+            runner::check(&exe, CodePath::Native, &bytes, &n, &d, LIMIT),
             "SIGSYS",
         );
         candidate(
-            runner::time(&exe, CodePath::Native, &bytes, &names(4), 2, 0, &d, LIMIT),
+            runner::time(&exe, CodePath::Native, &bytes, &n, 2, 0, &d, LIMIT),
             "SIGSYS",
         );
+    }
+}
+
+#[test]
+fn bytes_outside_the_protocol_are_the_candidates_failure() {
+    let d = std::env::temp_dir();
+    let (bytes, _) = inputs(4);
+    let n = names(4);
+    for (tag, body) in [
+        // An extra answer byte on every descriptor the child could hold (a
+        // forged answer for the next case among them).
+        (
+            "forge",
+            "for (int fd = 3; fd < 16; fd++) { uint8_t b = 0x11; \
+             if (syscall(SYS_write, fd, &b, 1)) {} } return sig[0] & 1;",
+        ),
+        // Taking the next token: the run stops answering (a hang, which
+        // meets the time limit) or the protocol breaks.
+        (
+            "steal",
+            "for (int fd = 3; fd < 16; fd++) { uint8_t b; \
+             if (syscall(SYS_read, fd, &b, 1)) {} } return sig[0] & 1;",
+        ),
+    ] {
+        let Some(exe) = build(tag, body) else {
+            return;
+        };
+        let short = Duration::from_secs(5);
+        match runner::check(&exe, CodePath::Native, &bytes, &n, &d, short) {
+            Err(Fail::Candidate(e)) => assert!(
+                e.contains("case 0") || e.contains("time limit"),
+                "{tag}: {e}"
+            ),
+            other => panic!("{tag}: {other:?}"),
+        }
+        match runner::time(&exe, CodePath::Native, &bytes, &n, 1, 0, &d, short) {
+            Err(Fail::Candidate(_)) => {}
+            other => panic!("{tag} (time): {other:?}"),
+        }
     }
 }
 
@@ -157,18 +217,43 @@ fn writing_an_input_faults() {
     };
     let d = std::env::temp_dir();
     let (bytes, _) = inputs(4);
+    let n = names(4);
     candidate(
-        runner::check(&exe, CodePath::Native, &bytes, 4, &d, LIMIT),
+        runner::check(&exe, CodePath::Native, &bytes, &n, &d, LIMIT),
         "read-only inputs",
     );
     candidate(
-        runner::time(&exe, CodePath::Portable, &bytes, &names(4), 2, 0, &d, LIMIT),
+        runner::time(&exe, CodePath::Portable, &bytes, &n, 2, 0, &d, LIMIT),
         "read-only inputs",
     );
     candidate(
-        runner::check_plain_with(None, &exe, CodePath::Native, &bytes, 4, &d, LIMIT),
+        runner::check_plain_bare(&exe, CodePath::Native, &bytes, &n, &d, LIMIT),
         "read-only inputs",
     );
+}
+
+#[test]
+fn reading_past_a_field_faults() {
+    for (tag, body) in [
+        ("pastpk", "return pk[1312] & 1;"),
+        ("pastsig", "return sig[2420] & 1;"),
+        ("pastmsg", "return msg[32] & 1;"),
+    ] {
+        let Some(exe) = build(tag, body) else {
+            return;
+        };
+        let d = std::env::temp_dir();
+        let (bytes, _) = inputs(2);
+        let n = names(2);
+        candidate(
+            runner::check(&exe, CodePath::Native, &bytes, &n, &d, LIMIT),
+            "case 0",
+        );
+        candidate(
+            runner::check_plain_bare(&exe, CodePath::Native, &bytes, &n, &d, LIMIT),
+            "past the end",
+        );
+    }
 }
 
 #[test]
@@ -178,20 +263,129 @@ fn exit_70_from_the_tree_is_never_the_judges() {
     };
     let d = std::env::temp_dir();
     let (bytes, _) = inputs(4);
+    let n = names(4);
     candidate(
-        runner::check(&exe, CodePath::Native, &bytes, 4, &d, LIMIT),
+        runner::check(&exe, CodePath::Native, &bytes, &n, &d, LIMIT),
         "exited 70",
     );
     candidate(
-        runner::time(&exe, CodePath::Native, &bytes, &names(4), 2, 0, &d, LIMIT),
+        runner::time(&exe, CodePath::Native, &bytes, &n, 2, 0, &d, LIMIT),
         "exited 70",
     );
     // In the runner's own process (check-plain, as under Valgrind): after
     // "ready", 70 is the candidate's.
     candidate(
-        runner::check_plain_with(None, &exe, CodePath::Native, &bytes, 4, &d, LIMIT),
-        "after the tree's code started",
+        runner::check_plain_bare(&exe, CodePath::Native, &bytes, &n, &d, LIMIT),
+        "the candidate's failure",
     );
+}
+
+/// The runner processes of `exe`: (pid, parent pid).
+fn processes_of(exe: &Path) -> Vec<(u32, u32)> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            let pid: u32 = p.file_name()?.to_str()?.parse().ok()?;
+            if std::fs::read_link(p.join("exe")).ok()? != exe {
+                return None;
+            }
+            let stat = std::fs::read_to_string(p.join("stat")).ok()?;
+            let after = &stat[stat.rfind(')')? + 2..];
+            let ppid = after.split(' ').nth(1)?.parse().ok()?;
+            Some((pid, ppid))
+        })
+        .collect()
+}
+
+/// The case numbers whose markers are anywhere in `pid`'s memory (every
+/// mapping, readable or not: /proc/<pid>/mem reads pages the process has
+/// made inaccessible, too).
+fn cases_in_memory(pid: u32) -> Vec<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let mut mem = std::fs::File::open(format!("/proc/{pid}/mem")).unwrap();
+    let mut found = std::collections::BTreeSet::new();
+    for l in maps.lines() {
+        let range = l.split(' ').next().unwrap();
+        let (a, b) = range.split_once('-').unwrap();
+        let (a, b) = (
+            u64::from_str_radix(a, 16).unwrap(),
+            u64::from_str_radix(b, 16).unwrap(),
+        );
+        if l.ends_with("[vsyscall]") || b - a > 1 << 30 {
+            continue;
+        }
+        let mut buf = vec![0u8; (b - a) as usize];
+        if mem.seek(SeekFrom::Start(a)).is_err() || mem.read_exact(&mut buf).is_err() {
+            continue;
+        }
+        let mut k = 0;
+        while let Some(at) = buf[k..].windows(MARK.len()).position(|w| w == MARK) {
+            let s = k + at + MARK.len();
+            if let Some(Ok(i)) = buf
+                .get(s..s + 5)
+                .map(|d| std::str::from_utf8(d).unwrap_or("x").parse())
+            {
+                found.insert(i);
+            }
+            k = s;
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[test]
+fn only_the_current_case_is_in_the_childs_memory() {
+    // The tree spins on case 5 (msg[0] == 0x5a), so the child is caught
+    // while it runs on that case.
+    let Some(exe) = build(
+        "isolate",
+        "if (msg[0] == 0x5a) { for (;;) { __asm__ volatile(\"\"); } } return sig[0] & 1;",
+    ) else {
+        return;
+    };
+    let n = 12;
+    let mut cases: Vec<Input> = (0..n).map(case).collect();
+    cases[5].msg[0] = 0x5a;
+    let bytes = runner::encode(&cases);
+    let nm = names(n);
+    for mode in ["check", "time"] {
+        let (exe2, bytes2, nm2) = (exe.clone(), bytes.clone(), nm.clone());
+        let timed = mode == "time";
+        let run = std::thread::spawn(move || {
+            let d = std::env::temp_dir();
+            let lim = Duration::from_secs(8);
+            if timed {
+                runner::time(&exe2, CodePath::Native, &bytes2, &nm2, 1, 0, &d, lim).map(|_| ())
+            } else {
+                runner::check(&exe2, CodePath::Native, &bytes2, &nm2, &d, lim).map(|_| ())
+            }
+        });
+        // The child: a runner process whose parent is one too.
+        let t0 = Instant::now();
+        let (child, sup) = loop {
+            let ps = processes_of(&exe);
+            if let Some(&(c, p)) = ps.iter().find(|(_, pp)| ps.iter().any(|(q, _)| q == pp)) {
+                break (c, p);
+            }
+            assert!(t0.elapsed() < Duration::from_secs(6), "{mode}: no child");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Spinning on case 5 by now (cases 0 to 4 answer at once).
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            cases_in_memory(child),
+            vec![5],
+            "{mode}: the child's memory"
+        );
+        assert_eq!(
+            cases_in_memory(sup),
+            Vec::<usize>::new(),
+            "{mode}: the supervisor's memory"
+        );
+        candidate(run.join().unwrap(), "time limit");
+    }
 }
 
 #[test]
@@ -206,7 +400,7 @@ fn a_hung_child_dies_with_its_supervisor() {
             &exe,
             CodePath::Native,
             &bytes,
-            1,
+            &names(1),
             &d,
             Duration::from_secs(2),
         ),
@@ -215,10 +409,9 @@ fn a_hung_child_dies_with_its_supervisor() {
     // The child got SIGKILL when its supervisor was killed (no orphan
     // spinning on): no process of that runner is left.
     std::thread::sleep(Duration::from_millis(500));
-    let left = std::fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|e| std::fs::read_link(e.ok()?.path().join("exe")).ok())
-        .filter(|p| p == &exe)
-        .count();
-    assert_eq!(left, 0, "a sandboxed child outlived its supervisor");
+    assert_eq!(
+        processes_of(&exe).len(),
+        0,
+        "a sandboxed child outlived its supervisor"
+    );
 }

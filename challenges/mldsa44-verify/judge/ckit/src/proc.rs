@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct Out {
+    /// The process id of the command started (a launcher's exec keeps it).
+    pub pid: u32,
     pub status: Option<i32>,
     /// Killed by a signal (the signal number), the time limit's included.
     pub signal: Option<i32>,
@@ -21,7 +23,10 @@ impl Out {
         self.status == Some(0)
     }
 
-    /// The last `n` bytes of stderr, as text, for messages.
+    /// The last `n` bytes of stderr, as text, for messages. Only for output
+    /// of the judge's own processes (or a process before it could run the
+    /// tree's code, and then on the judge's own stderr, never in public
+    /// output): see [`crate::diag`].
     pub fn stderr_tail(&self, n: usize) -> String {
         let s = String::from_utf8_lossy(&self.stderr);
         let s = s.trim();
@@ -33,32 +38,6 @@ impl Out {
             format!("...{}", &s[k..])
         } else {
             s.to_string()
-        }
-    }
-
-    /// Up to `n` bytes of stderr for a failure message: from the first line
-    /// that names the error (a sanitizer's `ERROR:` or `runtime error:`
-    /// headline) when there is one, else the tail.
-    pub fn stderr_excerpt(&self, n: usize) -> String {
-        let s = String::from_utf8_lossy(&self.stderr);
-        let at = s
-            .lines()
-            .find(|l| l.contains("ERROR: ") || l.contains("runtime error:"))
-            .map(|l| l.as_ptr() as usize - s.as_ptr() as usize);
-        match at {
-            Some(k) => {
-                let rest = s[k..].trim();
-                let mut end = rest.len().min(n);
-                while !rest.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end < rest.len() {
-                    format!("{}...", &rest[..end])
-                } else {
-                    rest.to_string()
-                }
-            }
-            None => self.stderr_tail(n),
         }
     }
 
@@ -92,6 +71,7 @@ pub fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start {cmd}: {e}"))?;
+    let pid = child.id();
     let mut sin = child.stdin.take().expect("piped stdin");
     let input = stdin.to_vec();
     let feeder = std::thread::spawn(move || {
@@ -130,6 +110,7 @@ pub fn run(
     #[cfg(not(unix))]
     let signal = None;
     Ok(Out {
+        pid,
         status: status.code(),
         signal,
         timed_out,

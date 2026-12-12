@@ -1,0 +1,20 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: an intrinsic (rdtsc) only the macOS build of an x86_64 C unit compiles, refused by the cross-target same-code check
+
+diff --git a/src/x86_64/verify.c b/src/x86_64/verify.c
+--- a/src/x86_64/verify.c
++++ b/src/x86_64/verify.c
+@@ -26,6 +26,12 @@
+ int mldsa44_verify_x86_64(const uint8_t pk[1312], const uint8_t msg[32],
+                          const uint8_t sig[2420])
+ {
++#if defined(__APPLE__)
++  /* Policy: an intrinsic only the macOS build compiles (rdtsc reads the
++   * cycle counter). macOS objects are not disassembled; the same-code check
++   * refuses C a non-ELF target compiles differently from Linux. */
++  (void)__builtin_ia32_rdtsc();
++#endif
+   /* FIPS 204 Algorithm 3, ctx = "": mldsa-native builds M' = 0 || 0 || msg. */
+   return mld_sign_verify(sig, msg, 32, NULL, 0, pk, NULL) == 0;
+ }
