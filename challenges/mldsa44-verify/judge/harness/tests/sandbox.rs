@@ -451,7 +451,10 @@ struct Image {
     cmdline: Vec<u8>,
     environ: Vec<u8>,
     fds: Vec<String>,
-    /// The mappings' permissions, offsets and names (not their addresses).
+    /// The mappings' permissions and names, sorted: not their addresses,
+    /// nor their order, which address-space randomisation decides per exec
+    /// (measured: an anonymous pair lands below or above libc, either way
+    /// round in either mode).
     maps: Vec<String>,
 }
 
@@ -461,14 +464,15 @@ fn image_of(pid: u32) -> Option<Image> {
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .collect();
     fds.sort();
-    let maps = String::from_utf8(proc_file(pid, "maps")?).ok()?;
-    let maps = maps
+    let text = String::from_utf8(proc_file(pid, "maps")?).ok()?;
+    let mut maps = text
         .lines()
         .map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             format!("{} {}", f[1], f.get(5).copied().unwrap_or(""))
         })
-        .collect();
+        .collect::<Vec<_>>();
+    maps.sort();
     Some(Image {
         cmdline: proc_file(pid, "cmdline")?,
         environ: proc_file(pid, "environ")?,
