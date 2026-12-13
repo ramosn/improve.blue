@@ -23,7 +23,7 @@ jobs:
       - name: integration
         env:
           FULL: "1"
-          FIX7: "1"
+          FIX7: "0"
           NB: "3"
           PLACE: "0"
           MEAS: "0"

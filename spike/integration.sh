@@ -9,10 +9,6 @@ step() { local n=$1; shift; local t0=$SECONDS; "$@"; local st=$?; echo "## $n: e
 echo "## host"; uname -m; lscpu | grep -E 'Model name|^CPU\(s\)|Thread' | cut -c1-200
 echo "## wait4 rusage vs the child's CLOCK_PROCESS_CPUTIME_ID (30M iterations; then an empty child)"
 gcc -O2 -o /tmp/rusage "$PWD0/spike/rusage.c" && /tmp/rusage 30000000 10 && /tmp/rusage 0 10
-if [ "${FIX7:-0}" = 1 ]; then
-  sed -i 's/is_some_and(|t| u64::from_str_radix(t, 16).is_ok());/is_some_and(|t| u64::from_str_radix(t.trim_start_matches("0x"), 16).is_ok());/' "$C/judge/ckit/src/machine.rs"
-  echo "## fix7: spike-only machine.rs workaround applied: $(grep -c 'trim_start_matches("0x"), 16).is_ok' "$C/judge/ckit/src/machine.rs")"
-fi
 mkdir -p "$T"; cp -R "$C" "$T/ws"; cp -R "$T/ws/baseline" "$T/ws/candidate"; touchouts "$T/ws"; cd "$T/ws"
 echo "## disk before apt: $(df -BM --output=used / | tail -1)"
 case "$(uname -m)" in x86_64) NEW="gcc-13-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static";; *) NEW="binutils-x86-64-linux-gnu";; esac
