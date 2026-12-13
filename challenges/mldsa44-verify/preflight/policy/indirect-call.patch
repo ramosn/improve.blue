@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: an indirect call through a register (x86_64 `call rax`, aarch64 `blr x9`): only direct jumps and calls, and `ret`
+Summary: policy: an indirect call through a register (x86_64 `call rax`, aarch64 `blr x9`): only direct ones, and `ret`
 
 diff --git a/src/x86_64/zz_indirect.S b/src/x86_64/zz_indirect.S
 new file mode 100644

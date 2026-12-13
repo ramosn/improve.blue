@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: cpuid hidden by a symbol inside an instruction (a lone REX prefix before a label), refused by the symbol-free decode
+Summary: policy: cpuid hidden by a symbol inside an instruction (a lone REX prefix before a label), refused by the raw decode
 
 diff --git a/src/x86_64/zz_split.S b/src/x86_64/zz_split.S
 new file mode 100644

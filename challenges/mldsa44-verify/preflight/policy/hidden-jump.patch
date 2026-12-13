@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: rdtsc hidden in a mov's immediate, reached by a jump from another section, refused by the check of the linked code
+Summary: policy: rdtsc hidden in a mov's immediate, reached by a jump from another section, refused by the linked-code check
 
 diff --git a/src/x86_64/zz_hidden.S b/src/x86_64/zz_hidden.S
 new file mode 100644

@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: .p2align 6 in a .S, which would hold the tree's code still across the layout phases, refused by the section check
+Summary: policy: .p2align 6 in a .S, which would hold the tree's code still across layout phases, refused by the section check
 
 diff --git a/src/x86_64/mldsa_poly_caddq_avx2_asm.S b/src/x86_64/mldsa_poly_caddq_avx2_asm.S
 index df4fcd8..c803913 100644

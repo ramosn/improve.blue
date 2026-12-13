@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: an intrinsic (rdtsc) only the macOS build of an x86_64 C unit compiles, refused by the cross-target same-code check
+Summary: policy: an rdtsc intrinsic only the macOS build of an x86_64 C unit compiles, refused by the same-code check
 
 diff --git a/src/x86_64/verify.c b/src/x86_64/verify.c
 --- a/src/x86_64/verify.c

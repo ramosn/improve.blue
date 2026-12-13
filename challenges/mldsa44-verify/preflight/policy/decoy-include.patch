@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: an include through a directory the tree does not have, reaching the compiler's emmintrin.h behind an empty decoy in src/
+Summary: policy: an include through a directory the tree lacks, reaching the compiler's emmintrin.h behind a decoy in src/
 
 diff --git a/src/emmintrin.h b/src/emmintrin.h
 new file mode 100644

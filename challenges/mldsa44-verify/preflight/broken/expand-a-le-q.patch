@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: broken: ExpandA's rejection sampler (portable C) accepts a sample equal to q (`<=` for `<`): a valid signature under a key whose A has such a sample is rejected
+Summary: broken: ExpandA's sampler (portable C) accepts a sample equal to q (`<=` for `<`), so A is wrong for a key with one
 
 diff --git a/src/mldsa_native/src/poly.c b/src/mldsa_native/src/poly.c
 --- a/src/mldsa_native/src/poly.c

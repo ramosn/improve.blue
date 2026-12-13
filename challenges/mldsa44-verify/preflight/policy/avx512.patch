@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: an AVX-512 instruction in an x86_64 .S (an SVE one in aarch64's, given by its encoding so that no ISA directive is needed): outside the Contract's ISA, refused by the machine-code check
+Summary: policy: an AVX-512 instruction in an x86_64 .S (aarch64: SVE, by its encoding), refused by the machine-code check
 
 diff --git a/src/aarch64/mldsa_poly_caddq_aarch64_asm.S b/src/aarch64/mldsa_poly_caddq_aarch64_asm.S
 --- a/src/aarch64/mldsa_poly_caddq_aarch64_asm.S

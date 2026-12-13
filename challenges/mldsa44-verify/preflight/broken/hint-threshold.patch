@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: broken: HintBitUnpack as a vectorised decoder without the check that the counts increase: counts swapped (same multiset) decode as the original hint
+Summary: broken: a vectorised HintBitUnpack without the count-order check: swapped counts decode as the original hint
 
 diff --git a/src/mldsa_native/src/packing.c b/src/mldsa_native/src/packing.c
 --- a/src/mldsa_native/src/packing.c

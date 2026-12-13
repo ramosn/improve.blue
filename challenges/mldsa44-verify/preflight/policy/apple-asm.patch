@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: cpuid in a .S only macOS assembles (x86_64), refused by the machine check of the macOS-preprocessed assembly assembled as ELF
+Summary: policy: cpuid in a .S only macOS assembles (x86_64), refused by the machine check of that target's assembly
 
 diff --git a/src/x86_64/zz_apple.S b/src/x86_64/zz_apple.S
 new file mode 100644

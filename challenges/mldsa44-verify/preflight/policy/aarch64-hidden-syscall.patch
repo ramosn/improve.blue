@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: the aarch64 native path calls a svc in the linked C library through a `ret` to an address it computed (x30 set by hand: `br`/`blr` are refused by the build); rejected by the emulated run's system-call filter (verify, x86_64 judge)
+Summary: policy: aarch64 reaches a libc svc by `ret` to a computed address: killed by the emulated run's syscall filter
 
 diff --git a/src/aarch64/verify.c b/src/aarch64/verify.c
 index 72cd59d..5961791 100644

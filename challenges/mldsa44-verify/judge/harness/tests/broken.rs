@@ -254,6 +254,14 @@ fn every_broken_fixture_is_caught_by_its_class() {
             text.starts_with("Challenge: mldsa44-verify\nBuilds-on: baseline\nSummary: broken: "),
             "{name}: header"
         );
+        // cb refuses a patch whose Summary is over 120 characters (and
+        // `cb preflight` then blocks the launch).
+        let summary = text.lines().nth(2).unwrap().trim_start_matches("Summary: ");
+        assert!(
+            (1..=120).contains(&summary.chars().count()),
+            "{name}: its Summary is {} characters (cb allows 1 to 120)",
+            summary.chars().count()
+        );
         let src = tree(&work.join(name), Some(p));
         let port = build(&src, &work.join(format!("{name}-portable")), None)
             .unwrap_or_else(|e| panic!("{name}: the portable unit does not build: {e}"));
