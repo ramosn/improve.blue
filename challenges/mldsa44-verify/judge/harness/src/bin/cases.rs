@@ -1,11 +1,12 @@
 //! Prints cases as JSON lines, for the cross-checks and for a person:
 //!
-//!   cases verify <seed>         the 102 verify cases
+//!   cases verify <seed>         the verify cases, in the order verify presents them
 //!   cases workload <seed>       the 1,024 scored cases
-//!   cases differential <seed>   the 10,031 differential cases
+//!   cases differential <seed>   the differential cases, in the order verify presents them
 //!   cases --raw verify <seed>   the runner's binary encoding instead (`ckit::runner::encode`)
 //!
-//! A line: {"class", "what", "pk", "msg", "sig" (hex), "expect": 0 or 1}.
+//! A line: {"class", "index" (the case's number within its class), "what",
+//! "pk", "msg", "sig" (hex), "expect": 0 or 1}.
 use harness::cases::{self, MlDsaCase};
 use std::io::Write;
 
@@ -34,6 +35,7 @@ fn main() {
     for c in &list {
         let v = serde_json::json!({
             "class": c.class,
+            "index": c.index,
             "what": c.what,
             "pk": hex::encode(&c.pk),
             "msg": hex::encode(&c.msg),

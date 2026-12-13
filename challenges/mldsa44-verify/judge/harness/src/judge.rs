@@ -71,12 +71,20 @@ pub fn kit(root: &Path) -> (PathBuf, PathBuf) {
     (root.join(INCLUDE), root.join(RUNNER_C))
 }
 
-/// CB_SEED (cb sets it): 1 if it is not set (a run by hand); an error (the
-/// caller's infra failure) if it is set but not a u64, so that a garbled
-/// seed is never silently replaced by seed 1.
+/// CB_SEED (cb sets it): 1 if it is not set (a run by hand), said on stderr
+/// so it is never silent; an error (the caller's infra failure) if it is set
+/// but not a u64, so that a garbled seed is never replaced by seed 1.
 pub fn seed() -> Result<u64, String> {
-    parse_seed(std::env::var_os("CB_SEED").map(|v| v.to_string_lossy().into_owned()))
+    let v = std::env::var_os("CB_SEED").map(|v| v.to_string_lossy().into_owned());
+    if v.is_none() {
+        eprintln!("{UNSET_SEED}");
+    }
+    parse_seed(v)
 }
+
+/// What [`seed`] says on stderr when CB_SEED is not set.
+pub const UNSET_SEED: &str =
+    "CB_SEED is not set: using seed 1 (a run by hand; cb sets a fresh seed for every run)";
 
 pub fn parse_seed(v: Option<String>) -> Result<u64, String> {
     match v {

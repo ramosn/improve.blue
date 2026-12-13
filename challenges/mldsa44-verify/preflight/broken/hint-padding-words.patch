@@ -1,0 +1,20 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: broken: HintBitUnpack's padding check reads y[W] and whole 8-byte words only, missing the unused index bytes between W+1 and the next multiple of 8
+
+diff --git a/src/mldsa_native/src/packing.c b/src/mldsa_native/src/packing.c
+--- a/src/mldsa_native/src/packing.c
++++ b/src/mldsa_native/src/packing.c
+@@ -191,6 +191,12 @@
+       decreases(MLDSA_OMEGA - j)
+     )
+     {
++      /* Broken: checks y[W], then whole 8-byte words only, from the first
++       * multiple of 8 above W: non-zero bytes at y[W+1 .. next word) pass. */
++      if (j != new_hint_count && j < ((new_hint_count + 8u) & ~7u))
++      {
++        continue;
++      }
+       if (packed_hints[j] != 0)
+       {
+         return MLD_ERR_FAIL;

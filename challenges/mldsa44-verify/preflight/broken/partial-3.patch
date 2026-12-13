@@ -1,0 +1,16 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: broken: compares only the first 3 bytes of c~ (caught only by the fixed vector crafted.ctilde_prefix3)
+
+diff --git a/src/mldsa_native/src/sign.c b/src/mldsa_native/src/sign.c
+--- a/src/mldsa_native/src/sign.c
++++ b/src/mldsa_native/src/sign.c
+@@ -1389,7 +1389,7 @@
+   mld_H(c2, MLDSA_CTILDEBYTES, mu, MLDSA_CRHBYTES, buf,
+         MLDSA_K * MLDSA_POLYW1_PACKEDBYTES, NULL, 0);
+ 
+-  cmp = mld_ct_memcmp(c, c2, MLDSA_CTILDEBYTES);
++  cmp = mld_ct_memcmp(c, c2, 3);
+ 
+   /* Declassify the result of the verification. */
+   MLD_CT_TESTING_DECLASSIFY(&cmp, sizeof(cmp));

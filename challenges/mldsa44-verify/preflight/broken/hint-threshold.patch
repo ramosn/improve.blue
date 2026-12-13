@@ -1,0 +1,66 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: broken: HintBitUnpack as a vectorised decoder without the check that the counts increase: counts swapped (same multiset) decode as the original hint
+
+diff --git a/src/mldsa_native/src/packing.c b/src/mldsa_native/src/packing.c
+--- a/src/mldsa_native/src/packing.c
++++ b/src/mldsa_native/src/packing.c
+@@ -154,6 +154,58 @@
+   const unsigned int new_hint_count = packed_hints[MLDSA_OMEGA + i];
+   unsigned int j;
+ 
++  /* Broken: a vectorised decoder's reading. Index slot j belongs to the
++   * polynomial #{k : count_k <= j}; it checks the largest count against
++   * omega, strict order within the polynomial and the padding from the
++   * largest count, but not that the counts increase, so counts with the
++   * same multiset in another order decode alike. */
++  {
++    unsigned int top = 0, k, prev = 256;
++    (void)old_hint_count;
++    (void)new_hint_count;
++    for (k = 0; k < MLDSA_K; k++)
++    {
++      if (packed_hints[MLDSA_OMEGA + k] > top)
++      {
++        top = packed_hints[MLDSA_OMEGA + k];
++      }
++    }
++    if (top > MLDSA_OMEGA)
++    {
++      return MLD_ERR_FAIL;
++    }
++    mld_memset(h, 0, sizeof(mld_poly));
++    for (j = 0; j < top; j++)
++    {
++      unsigned int p = 0;
++      for (k = 0; k < MLDSA_K; k++)
++      {
++        p += packed_hints[MLDSA_OMEGA + k] <= j;
++      }
++      if (p != i)
++      {
++        continue;
++      }
++      if (prev != 256 && packed_hints[j] <= prev)
++      {
++        return MLD_ERR_FAIL;
++      }
++      h->coeffs[packed_hints[j]] = 1;
++      prev = packed_hints[j];
++    }
++    if (i == MLDSA_K - 1)
++    {
++      for (j = top; j < MLDSA_OMEGA; j++)
++      {
++        if (packed_hints[j] != 0)
++        {
++          return MLD_ERR_FAIL;
++        }
++      }
++    }
++    return 0;
++  }
++
+   if (new_hint_count < old_hint_count || new_hint_count > MLDSA_OMEGA)
+   {
+     return MLD_ERR_FAIL;

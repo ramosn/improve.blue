@@ -1,0 +1,16 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: broken: UseHint (portable C) moves up when r0 >= 0, not r0 > 0: it differs from FIPS 204 only where a hint meets r0 = 0, which no honest signature has
+
+diff --git a/src/mldsa_native/src/rounding.h b/src/mldsa_native/src/rounding.h
+--- a/src/mldsa_native/src/rounding.h
++++ b/src/mldsa_native/src/rounding.h
+@@ -245,7 +245,7 @@
+    * Branch-free: a0 and a1 depend on the inputs (RULES.md option B).
+    *   a0 > 0:  a1 == 43 ? 0 : a1 + 1;   else:  a1 == 0 ? 43 : a1 - 1. */
+   {
+-    const uint32_t a0_pos = mld_ct_cmask_neg_i32(-a0);
++    const uint32_t a0_pos = mld_ct_cmask_neg_i32(-a0 - 1);
+     const int32_t up = mld_ct_sel_int32(
+         a1 + 1, 0, mld_ct_cmask_nonzero_u32((uint32_t)(a1 ^ 43)));
+     const int32_t down =

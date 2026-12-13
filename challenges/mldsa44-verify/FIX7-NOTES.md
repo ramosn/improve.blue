@@ -347,8 +347,8 @@ Each claim and the runner evidence for it:
     between a check child and a time child. The two VMs showed opposite
     orders (an anonymous `---p`/`rw-p` pair above or below libc), so the
     order is address-space randomisation, not the mode.
-  - The test now compares the sorted multiset of mappings. h7f checks that
-    on x86_64.
+  - The test now compares the sorted multiset of mappings, and passes on
+    all four runners in h7f.
 - **`schedstat` is absent on these kernels** (`/proc/<pid>/task/*/schedstat`,
   "schedstat: none", h7a-h7e). The first design read it; the process CPU
   clock replaced it.
@@ -424,13 +424,16 @@ reference `gcc`, empty function / native path):
 | Neoverse-N2 | 3319 / 34574 | 3227-3349 / 34424-34604 (h7c-h7e, 5 VMs) |
 | Neoverse-V3 | 1215 / 31041 | 1170 / 30867 (h7d) |
 | EPYC 9V74 | 4102 / 35870 | 5006 / 31765 (h7c) |
+| EPYC 9V45 | 2894 / 24244 | 3924 / 24782 (h7f) |
 | Xeon 6975P-C | — | 2904-2911 / 26899-27064 (h7d, h7e) |
 | Xeon 8573C, 8370C | — | 1598, 1614 (h7c, h7e) |
 
-On arm the per-case protocol cost is unchanged. The one same-model x86_64
-pair (EPYC 9V74) shows +22% on the empty function but a lower native
-figure, so the VMs differ. A plausible cause, not measured: CR4.TSD being
-switched on every context switch once `PR_SET_TSC` is set. The calibration
+On arm the per-case protocol cost is unchanged. On the two same-model AMD
+x86_64 pairs the empty function's per-case cost rose by about 1 µs (+22%
+on the 9V74, +36% on the 9V45), while the native figures moved less and in
+either direction. A plausible cause, not measured: CR4.TSD being switched
+on every context switch once `PR_SET_TSC` is set (each case is two
+switches). The calibration
 subtracts the per-case cost on both sides either way. Since CPU now counts
 from 'L', exec, loader and set-up are out of the figure entirely.
 
@@ -440,10 +443,13 @@ printed metrics (`bench seed` ×3 and `bench as nobody` ×2 per job):
 | | runs | native mean \|1−s\| | native max | native sd | portable mean | portable max | guard |
 |---|---|---|---|---|---|---|---|
 | g4e | 20 | 0.0013 | 0.0039 | 0.0017 | 0.0009 | 0.0042 | 18 pass, 2 unstable |
-| h7c+h7d+h7e | 60 | 0.0007 | 0.0054 | 0.0010 | 0.0009 | 0.0064 | 59 pass, 1 unstable |
+| h7c-h7f | 80 | 0.0008 | 0.0054 | 0.0012 | 0.0008 | 0.0064 | 75 pass, 5 unstable |
 
-The noise is not worse; the mean deviation halved on native. The one 0.0054
-was on the Xeon 8573C (h7c).
+The noise is not worse than g4e's: native mean deviation 0.0008 against
+0.0013, standard deviation 0.0012 against 0.0017. The largest deviations
+were on the Xeon 8573C (0.0054, h7c) and the EPYC 9V45 (0.0040, h7f). Four
+of the five "unstable" guards were on EPYC 9V45 VMs, as was one of g4e's
+two.
 
 **Step times** (s, same CPU model where available):
 
@@ -459,7 +465,19 @@ was on the Xeon 8573C (h7c).
 Bench grows by about 1 s on arm: the candidate's three extra phase-runner
 checks.
 
-**FULL run h7e vs g4e, step by step** (both architectures). Every step exits
+**Final FULL run h7f (tree of commit 1dbef30) vs g4e, step by step.** Two
+x86_64 jobs (Xeon 6975P-C, EPYC 9V45) and two arm jobs (Neoverse-N2):
+
+| step | g4e | h7f |
+|---|---|---|
+| setup, setup-cached, build, verify ×2, bench ×3, the nobody cycle | exit 0 everywhere | exit 0 everywhere |
+| judge tests (Linux) | 106 passed, 0 failed | 124 passed, 0 failed, on all four jobs |
+| preflight patches | 29/29 rejected | 40/40 rejected (11 new from FIX5) |
+| exploits | 12/12 refused | 12/12 refused |
+| verify seed 1 / bench (s), N2 | 9 / 22 | 9-10 / 22-24 |
+| verify seed 1 / bench (s), EPYC 9V45 | 9 / 18-19 | 9 / 20 |
+
+The earlier FULL run, h7e: every step exits
 0 on every job: setup, setup-cached, build, verify ×2, bench ×3, the nobody
 cycle.
 - Patches: 40/40 rejected in h7e. g4e had 29; the 11 new ones (`date`,

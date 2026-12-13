@@ -2,7 +2,10 @@
 //! vectors/SOURCE.md names: their sha256, the fifteen cases' names, order,
 //! comments and expected answers, their lengths (every message 32 bytes),
 //! and both the crate and the FIPS 204 module agreeing with each expectation.
-use harness::mldsa::{vectors, verify, verify_fips, MSG_LEN, PK_LEN, SIG_LEN};
+//! vectors/crafted.json, the judge's own fixed vectors: its sha256, its
+//! pinned count, and each vector what its name says.
+use harness::mldsa::fips::{self, Stage};
+use harness::mldsa::{crafted, vectors, verify, verify_fips, CRAFTED, MSG_LEN, PK_LEN, SIG_LEN};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -79,3 +82,43 @@ fn official_vectors() {
         "wycheproof-mldsa-44-verify.json is not the one SOURCE.md names"
     );
 }
+
+#[test]
+fn crafted_vectors() {
+    let v = crafted();
+    assert_eq!(v.len(), CRAFTED);
+    let names: Vec<&str> = v.iter().map(|x| x.name).collect();
+    assert_eq!(names, CRAFTED_NAMES);
+    for x in &v {
+        assert_eq!(
+            (x.pk.len(), x.msg.len(), x.sig.len()),
+            (PK_LEN, MSG_LEN, SIG_LEN),
+            "{}",
+            x.name
+        );
+        assert!(!x.valid, "{}", x.name);
+        assert!(!verify(&x.pk, &x.msg, &x.sig), "crate on {}", x.name);
+        assert!(
+            !verify_fips(&x.pk, &x.msg, &x.sig),
+            "FIPS 204 module on {}",
+            x.name
+        );
+        // crafted.ctilde_prefix<k>: decodes, z under the bound, c~ and c~'
+        // agree in exactly k bytes.
+        let k: usize = x.name["crafted.ctilde_prefix".len()..].parse().unwrap();
+        assert_eq!(
+            fips::classify(&x.pk, &x.msg, &x.sig),
+            Stage::Ctilde { common_prefix: k },
+            "{}",
+            x.name
+        );
+    }
+    assert_eq!(
+        sha256_of("crafted.json"),
+        CRAFTED_SHA256,
+        "crafted.json is not the one this test pins"
+    );
+}
+
+const CRAFTED_NAMES: [&str; CRAFTED] = ["crafted.ctilde_prefix3"];
+const CRAFTED_SHA256: &str = "2f59694dd614a95bfc286c2610c8a8678145874cee6b7b100373bc7815653b92";

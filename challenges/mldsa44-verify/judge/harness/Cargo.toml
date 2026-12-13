@@ -20,6 +20,10 @@ path = "src/bin/bench.rs"
 name = "cases"
 path = "src/bin/cases.rs"
 
+[[bin]]
+name = "craft"
+path = "src/bin/craft.rs"
+
 [dependencies]
 ckit = { path = "../ckit" }
 serde_json = "1"

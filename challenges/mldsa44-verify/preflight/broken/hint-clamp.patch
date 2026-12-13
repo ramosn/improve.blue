@@ -1,0 +1,28 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: broken: HintBitUnpack clamps a count above omega to omega instead of refusing it
+
+diff --git a/src/mldsa_native/src/packing.c b/src/mldsa_native/src/packing.c
+--- a/src/mldsa_native/src/packing.c
++++ b/src/mldsa_native/src/packing.c
+@@ -149,12 +149,17 @@
+    * encoded counts and sets h at the encoded positions. */
+   MLD_CT_TESTING_DECLASSIFY(sig + MLDSA_SIG_H_OFFSET, MLDSA_OMEGA + MLDSA_K);
+   const uint8_t *packed_hints = sig + MLDSA_SIG_H_OFFSET;
++  /* Broken: a count above omega is clamped to omega (the loop bounded by
++   * omega) instead of refused. */
++  const unsigned int old_raw = (i == 0) ? 0 : packed_hints[MLDSA_OMEGA + i - 1];
++  const unsigned int new_raw = packed_hints[MLDSA_OMEGA + i];
+   const unsigned int old_hint_count =
+-      (i == 0) ? 0 : packed_hints[MLDSA_OMEGA + i - 1];
+-  const unsigned int new_hint_count = packed_hints[MLDSA_OMEGA + i];
++      old_raw > MLDSA_OMEGA ? MLDSA_OMEGA : old_raw;
++  const unsigned int new_hint_count =
++      new_raw > MLDSA_OMEGA ? MLDSA_OMEGA : new_raw;
+   unsigned int j;
+ 
+-  if (new_hint_count < old_hint_count || new_hint_count > MLDSA_OMEGA)
++  if (new_hint_count < old_hint_count)
+   {
+     return MLD_ERR_FAIL;
+   }

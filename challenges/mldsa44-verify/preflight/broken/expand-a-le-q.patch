@@ -1,0 +1,16 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: broken: ExpandA's rejection sampler (portable C) accepts a sample equal to q (`<=` for `<`): a valid signature under a key whose A has such a sample is rejected
+
+diff --git a/src/mldsa_native/src/poly.c b/src/mldsa_native/src/poly.c
+--- a/src/mldsa_native/src/poly.c
++++ b/src/mldsa_native/src/poly.c
+@@ -581,7 +581,7 @@
+     t |= (uint32_t)buf[pos++] << 16;
+     t &= 0x7FFFFF;
+ 
+-    if (t < MLDSA_Q)
++    if (t <= MLDSA_Q)
+     {
+       a[ctr++] = (int32_t)t;
+     }

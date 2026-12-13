@@ -160,7 +160,7 @@ int main(int argc, char **argv)
   size_t cap = 1 << 20;
   char *line = malloc(cap), *hex = malloc(cap);
   unsigned char *msg = malloc(cap / 2), pk[PK_BYTES], sig[SIG_BYTES + 1];
-  char cls[64], what[256], ex[8];
+  char cls[64], what[1024], ex[8];
   if (line == NULL || hex == NULL || msg == NULL)
     return 2;
 

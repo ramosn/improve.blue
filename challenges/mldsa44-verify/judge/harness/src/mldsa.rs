@@ -201,6 +201,15 @@ pub enum HintMaul {
     /// The last count set to ω+1, so a decoder that reads indices from y itself also reads the zero tail and
     /// y[80] = count₀. Needs a base from `Sk::search_count_over_omega_base`.
     CountAboveOmega,
+    /// A non-zero byte `value` at unused index slot `at` (W ≤ at < ω). Needs W < ω.
+    TailAt { at: usize, value: u8 },
+    /// Count bytes p−1 and p swapped (1 ≤ p ≤ 3, the two unequal): the same multiset of counts, no longer
+    /// increasing, which a decoder that assigns slot j to polynomial #{i : c_i ≤ j} reads as the same
+    /// hint ([`fips::HintRead::Threshold`]).
+    CountPermuted { p: usize },
+    /// The last count set to `value` > ω. Needs weight ω, so that a decoder that clamps counts to ω
+    /// ([`fips::HintRead::Clamp`]) reads the same hint.
+    CountClamped { value: u8 },
 }
 
 fn counts(sig: &[u8]) -> [usize; 4] {
@@ -250,66 +259,88 @@ pub fn maul_hint(sig: &[u8], kind: HintMaul) -> Vec<u8> {
             s[h + OMEGA - 1] = 1;
         }
         HintMaul::CountAboveOmega => s[h + OMEGA + 3] = (OMEGA + 1) as u8,
+        HintMaul::TailAt { at, value } => {
+            assert!(
+                (w..OMEGA).contains(&at) && value != 0,
+                "tail_at needs W <= at < omega and a non-zero byte"
+            );
+            s[h + at] = value;
+        }
+        HintMaul::CountPermuted { p } => {
+            assert!(
+                (1..4).contains(&p) && c[p - 1] != c[p],
+                "count_permuted needs two unequal counts"
+            );
+            s.swap(h + OMEGA + p - 1, h + OMEGA + p);
+        }
+        HintMaul::CountClamped { value } => {
+            assert!(
+                w == OMEGA && value as usize > OMEGA,
+                "count_clamped needs weight omega and a count above omega"
+            );
+            s[h + OMEGA + 3] = value;
+        }
     }
     s
 }
 
 // ---------------------------------------------------------------- c̃ prefix grinder
+/// The c̃-prefix grinder's limit: 4 bytes is about 2^32 tries (hours on a laptop, once, for
+/// `vectors/crafted.json`); per seed only 1 and 2 are ground.
+pub const MAX_PREFIX_GRIND: usize = 4;
+
 /// A signature whose c̃ and c̃′ (the hash a verifier recomputes) agree in exactly the first `prefix_bytes`
-/// bytes (1 or 2; anything else panics). The 2-byte grind takes about 65,536 tries of 16 µs on average, with a
-/// long geometric tail: about 1.4 s on average and about 4.6 s at the worst of 20 runs measured. So a verifier that compares
-/// only a prefix of c̃ accepts it and a correct one rejects it. A random 32-byte message, a random z with
-/// ‖z‖∞ ≤ γ1−β−1 and a random valid hint of 8 ones a polynomial are fixed; c̃ is redrawn.
-/// Returns (msg, sig).
+/// bytes (1 to [`MAX_PREFIX_GRIND`]), so a verifier that compares only that many bytes of c̃ accepts it
+/// and a correct one rejects it. It is shaped as any honest signature: a random 32-byte message, then
+/// the z and h of the first honest signing candidate for it (so ‖z‖∞ and the hint counts are those of a
+/// signature of the workload); only c̃ is redrawn, attempt k's from `fips::attempt_rng(sub, k)` with
+/// `sub` the next 32 bytes of `rng`, tried on every core ([`fips::first_hit`]): the result is the first
+/// hit in k's order, whatever the number of cores. 2^(8·prefix) tries of about 18 µs on average: a
+/// 2-byte grind is about 1.2 s of CPU, a fraction of a second on 4 cores or more. Returns (msg, sig,
+/// k).
 pub fn grind_ctilde_prefix(
     key: &Key,
     prefix_bytes: usize,
     rng: &mut ChaCha20Rng,
-) -> (Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>, u64) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    grind_ctilde_prefix_on(threads, key, prefix_bytes, rng)
+}
+
+/// [`grind_ctilde_prefix`] on `threads` threads (the same result).
+pub fn grind_ctilde_prefix_on(
+    threads: usize,
+    key: &Key,
+    prefix_bytes: usize,
+    rng: &mut ChaCha20Rng,
+) -> (Vec<u8>, Vec<u8>, u64) {
     assert!(
-        (1..=2).contains(&prefix_bytes),
-        "grind_ctilde_prefix grinds 1 or 2 prefix bytes, not {prefix_bytes}"
+        (1..=MAX_PREFIX_GRIND).contains(&prefix_bytes),
+        "grind_ctilde_prefix grinds 1 to {MAX_PREFIX_GRIND} prefix bytes, not {prefix_bytes}"
     );
-    const ZB: i64 = (GAMMA1 - BETA) as i64;
-    let below = |rng: &mut ChaCha20Rng, n: usize| (rng.next_u64() % n as u64) as usize;
     let mut msg = vec![0u8; 32];
     rng.fill_bytes(&mut msg);
+    let mut rnd = [0u8; 32];
+    rng.fill_bytes(&mut rnd);
+    let mut sub = [0u8; 32];
+    rng.fill_bytes(&mut sub);
     let p = fips::pk_expand(&key.pk);
     let mu = fips::mu_of(&p.tr, &[&[0, 0], &msg]);
-    let mut z = [[0i64; fips::N]; 4];
-    for x in z.iter_mut().flatten() {
-        *x = below(rng, (2 * (ZB - 1) + 1) as usize) as i64 - (ZB - 1);
-    }
-    let mut h = [[false; fips::N]; fips::K];
-    for poly in h.iter_mut() {
-        let mut k = 0;
-        while k < 8 {
-            let j = below(rng, fips::N);
-            if !poly[j] {
-                poly[j] = true;
-                k += 1;
-            }
-        }
-    }
-    let azh = fips::az_hat(&p, &z);
+    let (_, z, h) = key.fips().honest_candidate(&mu, &rnd);
+    let fast = fips::CtPrime::new(&key.pk, &mu, &z, &h);
     let mut tail = fips::z_encode(&z);
     tail.extend(fips::hint_pack(&h));
-    loop {
+    let (k, ct) = fips::first_hit_on(threads, u64::MAX, |k| {
         let mut ct = [0u8; 32];
-        rng.fill_bytes(&mut ct);
-        let ctp = fips::ct_prime(&p, &mu, &ct, &azh, &h);
-        if ct
-            .iter()
-            .zip(ctp.iter())
-            .take_while(|(a, b)| a == b)
-            .count()
-            == prefix_bytes
-        {
-            let mut sig = ct.to_vec();
-            sig.extend_from_slice(&tail);
-            return (msg, sig);
-        }
-    }
+        fips::attempt_rng(&sub, k).fill_bytes(&mut ct);
+        let ctp = fast.of(&ct);
+        let common = ct.iter().zip(&ctp).take_while(|(a, b)| a == b).count();
+        (common == prefix_bytes).then_some(ct)
+    })
+    .expect("an unbounded search ends with a hit");
+    let mut sig = ct.to_vec();
+    sig.extend_from_slice(&tail);
+    (msg, sig, k)
 }
 
 // ---------------------------------------------------------------- official vectors
@@ -330,8 +361,28 @@ pub struct Vector {
 /// expecting false), then `.56` to `.63`, `.79`, `.80` (valid signatures at signing-side boundaries,
 /// expecting true). Every message is 32 bytes.
 pub fn vectors() -> Vec<Vector> {
-    let v: Value = serde_json::from_str(include_str!("../../../vectors/official.json"))
-        .expect("the vectors file is JSON");
+    parse_vectors(include_str!("../../../vectors/official.json"))
+}
+
+/// How many vectors `vectors/crafted.json` holds (a lost or added one is a failed load, so a panic: infra).
+pub const CRAFTED: usize = 1;
+
+/// The judge's own fixed vectors, from include_str!("../../../vectors/crafted.json"): the cases too slow
+/// to make per seed (`src/bin/craft.rs` made them; each says how in `made_by`): `crafted.ctilde_prefix3`,
+/// a signature whose c̃ agrees with the recomputed c̃′ in exactly its first 3 bytes (expecting false).
+pub fn crafted() -> Vec<Vector> {
+    let v = parse_vectors(include_str!("../../../vectors/crafted.json"));
+    assert_eq!(
+        v.len(),
+        CRAFTED,
+        "vectors/crafted.json holds {} vectors, not {CRAFTED}",
+        v.len()
+    );
+    v
+}
+
+fn parse_vectors(text: &str) -> Vec<Vector> {
+    let v: Value = serde_json::from_str(text).expect("the vectors file is JSON");
     let list = v["vectors"].as_array().expect("a vectors array");
     list.iter()
         .map(|e| {

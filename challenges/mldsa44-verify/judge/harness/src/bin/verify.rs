@@ -13,9 +13,13 @@
 //! builds (`gcc-portable` on the portable path, `gcc` on each path); the
 //! differential set on the portable path of `gcc-portable` and the native
 //! path of `gcc`, whose answers must be identical between the paths and
-//! right; the clang build, the ASan + UBSan build, memcheck on the gcc build
-//! and the constant-time check (the ct build under memcheck, inputs
-//! undefined), each on each path; the stack limit on each path.
+//! right; the scored runner's other layout phases (`gcc-16`, `gcc-32`,
+//! `gcc-48`, which bench times as much as `gcc`): the verify cases on each
+//! path and the differential set on the native path (the only path bench
+//! times on them), each answer right; the clang build, the ASan + UBSan
+//! build, memcheck on the gcc build and the constant-time check (the ct
+//! build under memcheck, inputs undefined), each on each path; the stack
+//! limit on each path of every scored runner.
 //!
 //! Natively every run is sandboxed by the runner (judge/c/runner.c): one
 //! case at a time in the child's address space, the inputs read-only, the
@@ -31,16 +35,10 @@ use harness::cases::{self, MlDsaCase};
 use harness::judge::{self, verdict};
 use std::path::{Path, PathBuf};
 
+/// Each case's name (its class and number within the class, whatever
+/// position it is presented at).
 fn names(cases: &[MlDsaCase]) -> Vec<String> {
-    let mut seen = std::collections::HashMap::new();
-    cases
-        .iter()
-        .map(|c| {
-            let k = seen.entry(c.class).or_insert(0usize);
-            *k += 1;
-            c.name(*k - 1)
-        })
-        .collect()
+    cases.iter().map(MlDsaCase::name).collect()
 }
 
 /// The first case whose answer is not its expected 1 or 0.
@@ -233,6 +231,57 @@ fn main() {
         verdict(false, false, &d);
     }
 
+    // The other layout phases of the scored runner: bench times them as
+    // much as phase 0, so they pass the same cases.
+    let scored_path = *paths.last().unwrap();
+    for &phase in &judge::LAYOUT_PHASES[1..] {
+        let name = toolchain::phase_runner(phase, false);
+        let e = run_or_die(
+            &format!("{name} build"),
+            runner::native_entry(&exe(&name), &root, judge::NATIVE_LIMIT),
+        );
+        if e != entry {
+            verdict(
+                false,
+                false,
+                &format!(
+                    "the {name} build's native entry is {e:?}, the gcc build's {entry:?}: \
+                     every build must compile the same code"
+                ),
+            );
+        }
+        for &p in &paths {
+            let c = checked(
+                &format!("{name} build (layout phase {phase})"),
+                p,
+                runner::check(
+                    &exe(&name),
+                    p,
+                    &bytes,
+                    &case_names,
+                    &root,
+                    judge::NATIVE_LIMIT,
+                ),
+            );
+            stacks.push((p, c.stack));
+        }
+        let what = format!("differential, {name} build (layout phase {phase}), {scored_path} path");
+        let c = run_or_die(
+            &what,
+            runner::check(
+                &exe(&name),
+                scored_path,
+                &diff_bytes,
+                &diff_names,
+                &root,
+                judge::NATIVE_LIMIT,
+            ),
+        );
+        if let Some(w) = first_wrong(&diff, &diff_names, &c.answers) {
+            verdict(false, false, &format!("{what}: {w}"));
+        }
+    }
+
     for &p in &paths {
         checked(
             "clang build",
@@ -365,9 +414,10 @@ fn main() {
         true,
         false,
         &format!(
-            "{n} cases (seed {seed}) on {path_list}: the gcc (and portable-only gcc), clang \
-             and sanitizer builds, memcheck and the constant-time check; {} differential \
-             cases, identical on every path; stack {}; PQV_DECLASSIFY at: {listed}",
+            "{n} cases (seed {seed}) on {path_list}: the gcc (and portable-only gcc, and \
+             every layout phase), clang and sanitizer builds, memcheck and the constant-time \
+             check; {} differential cases, identical on every path and phase; stack {}; \
+             PQV_DECLASSIFY at: {listed}",
             diff.len(),
             stack_list.join(", ")
         ),
@@ -378,10 +428,11 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn case(expect: bool) -> MlDsaCase {
+    fn case(expect: bool, index: usize) -> MlDsaCase {
         MlDsaCase {
             class: "differential",
             what: "x".into(),
+            index,
             pk: vec![],
             msg: vec![],
             sig: vec![],
@@ -391,7 +442,7 @@ mod tests {
 
     #[test]
     fn disagreements_are_reported_precisely() {
-        let c = vec![case(true), case(false), case(false)];
+        let c = vec![case(true, 0), case(false, 1), case(false, 2)];
         let n = names(&c);
         assert_eq!(first_disagreement(&c, &n, &[1, 0, 0], &[1, 0, 0]), None);
         let d = first_disagreement(&c, &n, &[1, 0, 0], &[1, 0, 1]).unwrap();

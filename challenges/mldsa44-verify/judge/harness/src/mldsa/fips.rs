@@ -5,9 +5,11 @@
 //! Its honest keygen and signing are byte-identical to the crate's (`tests/mldsa_gen.rs`).
 #![allow(non_snake_case)]
 use rand_chacha::ChaCha20Rng;
-use rand_core::RngCore;
+use rand_core::{RngCore, SeedableRng};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::{Shake128, Shake256};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 pub const Q: i64 = 8_380_417;
 pub const N: usize = 256;
@@ -170,7 +172,8 @@ pub fn sample_in_ball(ct: &[u8]) -> Poly {
     }
     c
 }
-fn rej_ntt_poly(seed: &[u8]) -> Poly {
+/// Alg 30 RejNTTPoly; `le_q`: a sample equal to q accepted too (a wrong `<=`), as 0.
+fn rej_ntt_poly(seed: &[u8], le_q: bool) -> Poly {
     let mut h = Shake128::default();
     h.update(seed);
     let mut rd = h.finalize_xof();
@@ -180,12 +183,55 @@ fn rej_ntt_poly(seed: &[u8]) -> Poly {
     while j < N {
         rd.read(&mut b);
         let z = b[0] as i64 | (b[1] as i64) << 8 | ((b[2] & 127) as i64) << 16;
-        if z < Q {
-            a[j] = z;
+        if z < Q || (le_q && z == Q) {
+            a[j] = z % Q;
             j += 1;
         }
     }
     a
+}
+
+/// What ExpandA's rejection sampling meets on ρ, over the samples a correct RejNTTPoly reads (each of
+/// the 16 streams until its 256th accepted sample): how many samples equal q exactly (a sampler that
+/// accepts `<= q` differs exactly when this is non-zero), how many are rejected (≥ q), and the most
+/// rejections in one aligned group of 4 consecutive samples of a stream (4-, 8- and 16-sample SIMD
+/// lanes all start at a multiple of 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RejScan {
+    pub equal_q: usize,
+    pub rejected: usize,
+    pub max_rejected_in_group4: usize,
+}
+
+pub fn rej_scan(rho: &[u8]) -> RejScan {
+    let mut out = RejScan::default();
+    for r in 0..K {
+        for s in 0..L {
+            let mut h = Shake128::default();
+            h.update(rho);
+            h.update(&[s as u8, r as u8]);
+            let mut rd = h.finalize_xof();
+            let (mut j, mut k, mut group) = (0usize, 0usize, 0usize);
+            let mut b = [0u8; 3];
+            while j < N {
+                rd.read(&mut b);
+                let z = b[0] as i64 | (b[1] as i64) << 8 | ((b[2] & 127) as i64) << 16;
+                if k % 4 == 0 {
+                    group = 0;
+                }
+                if z < Q {
+                    j += 1;
+                } else {
+                    out.rejected += 1;
+                    out.equal_q += (z == Q) as usize;
+                    group += 1;
+                    out.max_rejected_in_group4 = out.max_rejected_in_group4.max(group);
+                }
+                k += 1;
+            }
+        }
+    }
+    out
 }
 fn rej_bounded_poly(seed: &[u8]) -> Poly {
     let mut h = Shake256::default();
@@ -215,13 +261,17 @@ fn rej_bounded_poly(seed: &[u8]) -> Poly {
     a
 }
 pub fn expand_a(rho: &[u8]) -> [[Poly; L]; K] {
+    expand_a_with(rho, false)
+}
+/// Alg 32 ExpandA, `le_q` as [`rej_ntt_poly`]'s.
+pub fn expand_a_with(rho: &[u8], le_q: bool) -> [[Poly; L]; K] {
     let mut a = [[[0i64; N]; L]; K];
     for (r, row) in a.iter_mut().enumerate() {
         for (s, cell) in row.iter_mut().enumerate() {
             let mut seed = rho.to_vec();
             seed.push(s as u8);
             seed.push(r as u8);
-            *cell = rej_ntt_poly(&seed);
+            *cell = rej_ntt_poly(&seed, le_q);
         }
     }
     a
@@ -280,8 +330,12 @@ fn make_hint(z: i64, r: i64) -> bool {
     high_bits(r) != high_bits(r + z)
 }
 pub fn use_hint(h: bool, r: i64) -> i64 {
+    use_hint_with(h, r, false)
+}
+/// Alg 40 UseHint; `ge`: the wrong rule `r0 >= 0` for `r0 > 0` (moves up at r0 = 0).
+pub fn use_hint_with(h: bool, r: i64, ge: bool) -> i64 {
     let (r1, r0, _) = decompose(r);
-    if h && r0 > 0 {
+    if h && (r0 > 0 || (ge && r0 == 0)) {
         (r1 + 1) % 44
     } else if h {
         md(r1 - 1, 44)
@@ -381,15 +435,60 @@ pub fn hint_pack(h: &Hint) -> Vec<u8> {
     }
     y
 }
-/// Alg 21 HintBitUnpack. `lax`: the same loop with its three ⊥ checks removed (count order / count > ω,
-/// index order within a polynomial, non-zero tail). Indices are read from y itself, so a count above ω
-/// reads into the count bytes, as a literal transcription would. Returns None for ⊥ (or, lax, reading past y).
-pub fn hint_unpack(y: &[u8], lax: bool) -> Option<Hint> {
+/// How a verifier decodes the hint (Alg 21 HintBitUnpack, or a wrong decoder a trap is made for).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HintRead {
+    /// FIPS 204 Alg 21.
+    #[default]
+    Strict,
+    /// Alg 21's loop with its three ⊥ checks removed (count order / count > ω, index order within a
+    /// polynomial, non-zero tail). Indices are read from y itself, so a count above ω reads into the count
+    /// bytes, as a literal transcription would.
+    Literal,
+    /// A vectorised decoder: index slot j belongs to polynomial #{i : c_i ≤ j}; it checks max c_i ≤ ω,
+    /// strict order within each polynomial and a zero tail from max c_i, but not that the counts
+    /// increase, so it reads counts with the same multiset alike (review finding 5a).
+    Threshold,
+    /// Alg 21 with a count above ω clamped to ω instead of refused (a loop bounded by ω).
+    Clamp,
+    /// Alg 21 whose tail check reads only y[W] and the whole 8-byte words from the first multiple of 8
+    /// above W (a SIMD tail check that skips the partial word), so non-zero bytes at y[W+1..⌈W+1⌉₈)
+    /// pass.
+    PaddingWords,
+}
+
+/// Alg 21 HintBitUnpack, or the wrong decoder `how` names. Returns None for ⊥ (or, `Literal`, reading
+/// past y).
+pub fn hint_unpack(y: &[u8], how: HintRead) -> Option<Hint> {
     let mut h = [[false; N]; K];
+    if how == HintRead::Threshold {
+        let c: [usize; K] = std::array::from_fn(|i| y[OMEGA + i] as usize);
+        let top = *c.iter().max().unwrap();
+        if top > OMEGA {
+            return None;
+        }
+        let mut prev: Option<(usize, u8)> = None;
+        for (j, &v) in y[..top].iter().enumerate() {
+            let p = c.iter().filter(|&&ci| ci <= j).count();
+            if p >= K {
+                return None;
+            }
+            if matches!(prev, Some((q, w)) if q == p && w >= v) {
+                return None;
+            }
+            h[p][v as usize] = true;
+            prev = Some((p, v));
+        }
+        return y[top..OMEGA].iter().all(|&b| b == 0).then_some(h);
+    }
+    let strict = how != HintRead::Literal;
     let mut index = 0usize;
     for i in 0..K {
-        let c = y[OMEGA + i] as usize;
-        if !lax && (c < index || c > OMEGA) {
+        let mut c = y[OMEGA + i] as usize;
+        if how == HintRead::Clamp {
+            c = c.min(OMEGA);
+        }
+        if strict && (c < index || c > OMEGA) {
             return None;
         }
         let first = index;
@@ -397,16 +496,18 @@ pub fn hint_unpack(y: &[u8], lax: bool) -> Option<Hint> {
             if index >= y.len() {
                 return None;
             }
-            if !lax && index > first && y[index - 1] >= y[index] {
+            if strict && index > first && y[index - 1] >= y[index] {
                 return None;
             }
             h[i][y[index] as usize] = true;
             index += 1;
         }
     }
-    if !lax {
-        for &b in &y[index..OMEGA] {
-            if b != 0 {
+    let tail_ok =
+        |j: usize| how != HintRead::PaddingWords || j == index || j >= (index + 8) / 8 * 8;
+    if strict {
+        for (j, &b) in y.iter().enumerate().take(OMEGA).skip(index) {
+            if b != 0 && tail_ok(j) {
                 return None;
             }
         }
@@ -590,11 +691,18 @@ pub fn sign_mu(sk: &Sk, mu: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------- verify (Alg 8)
-#[derive(Clone, Copy, Default)]
+/// A verifier with one rule changed, for checking that a trap is accepted by the wrong verifier it is
+/// there to catch (the default is FIPS 204).
+#[derive(Clone, Copy, Default, Debug)]
 pub struct Lax {
-    pub hint: bool,
+    pub hint: HintRead,
     pub no_norm: bool,
+    /// Compare only the first n bytes of c̃.
     pub prefix: Option<usize>,
+    /// UseHint with `r0 >= 0` for `r0 > 0`.
+    pub use_hint_ge: bool,
+    /// RejNTTPoly accepting a sample equal to q.
+    pub expand_a_le_q: bool,
 }
 pub struct Pk {
     pub a_hat: [[Poly; L]; K],
@@ -602,9 +710,12 @@ pub struct Pk {
     pub tr: Vec<u8>,
 }
 pub fn pk_expand(pk: &[u8]) -> Pk {
+    pk_expand_with(pk, false)
+}
+pub fn pk_expand_with(pk: &[u8], le_q: bool) -> Pk {
     let (rho, t1) = pk_decode(pk);
     Pk {
-        a_hat: expand_a(&rho),
+        a_hat: expand_a_with(&rho, le_q),
         t1d_hat: t1.map(|p| ntt(&p.map(|x| x << D))),
         tr: shake256(&[pk], 64),
     }
@@ -620,33 +731,115 @@ pub fn az_hat(p: &Pk, z: &[[i64; N]; L]) -> Vecp<K> {
         acc
     })
 }
+/// w'approx = Az − c·t1·2^d (coefficient domain) for c̃ and Az^.
+pub fn w_approx(p: &Pk, ct: &[u8], azh: &Vecp<K>) -> Vecp<K> {
+    let c_hat = ntt(&sample_in_ball(ct));
+    std::array::from_fn(|r| intt(&psub(&azh[r], &pmul(&c_hat, &p.t1d_hat[r]))))
+}
 /// c~' for (c~, Az^, h) under μ: the hash a verifier compares against c~.
 pub fn ct_prime(p: &Pk, mu: &[u8], ct: &[u8], azh: &Vecp<K>, h: &Hint) -> Vec<u8> {
-    let c_hat = ntt(&sample_in_ball(ct));
-    let w1: Vecp<K> = std::array::from_fn(|r| {
-        let wa = intt(&psub(&azh[r], &pmul(&c_hat, &p.t1d_hat[r])));
-        std::array::from_fn(|i| use_hint(h[r][i], wa[i]))
-    });
+    ct_prime_with(p, mu, ct, azh, h, false)
+}
+/// [`ct_prime`] with UseHint's rule as [`use_hint_with`]'s `ge`.
+pub fn ct_prime_with(p: &Pk, mu: &[u8], ct: &[u8], azh: &Vecp<K>, h: &Hint, ge: bool) -> Vec<u8> {
+    let wa = w_approx(p, ct, azh);
+    let w1: Vecp<K> =
+        std::array::from_fn(|r| std::array::from_fn(|i| use_hint_with(h[r][i], wa[r][i], ge)));
     shake256(&[mu, &w1_encode(&w1)], CT_LEN)
+}
+/// [`ct_prime`] for a fixed (pk, μ, z, h) and many c̃, faster: Az once in the coefficient domain, then
+/// per c̃ the product c·t1·2^d by c's 39 non-zero coefficients (negacyclic shifts) instead of NTTs. The
+/// same function as [`ct_prime`] (`tests/cases.rs` checks).
+pub struct CtPrime {
+    az: [[i32; N]; K],
+    t1d: [[i32; N]; K],
+    h: Hint,
+    mu: Vec<u8>,
+}
+impl CtPrime {
+    pub fn new(pk: &[u8], mu: &[u8], z: &[[i64; N]; L], h: &Hint) -> CtPrime {
+        let p = pk_expand(pk);
+        let azh = az_hat(&p, z);
+        let (_, t1) = pk_decode(pk);
+        CtPrime {
+            az: azh.map(|a| intt(&a).map(|x| x as i32)),
+            t1d: t1.map(|p| p.map(|x| (x << D) as i32)),
+            h: *h,
+            mu: mu.to_vec(),
+        }
+    }
+    pub fn of(&self, ct: &[u8]) -> Vec<u8> {
+        let c = sample_in_ball(ct);
+        let w1: Vecp<K> = std::array::from_fn(|r| {
+            // Σ c_j x^j · t1·2^d, |coefficients| < 39·2^23 < 2^31.
+            let mut acc = [0i32; N];
+            let t = &self.t1d[r];
+            for (j, &cj) in c.iter().enumerate() {
+                if cj == 0 {
+                    continue;
+                }
+                // coefficient i + j gets c_j·t_i, negated when it wraps past x^256.
+                let (lo, hi) = acc.split_at_mut(j);
+                if cj == 1 {
+                    hi.iter_mut().zip(&t[..N - j]).for_each(|(a, &x)| *a += x);
+                    lo.iter_mut().zip(&t[N - j..]).for_each(|(a, &x)| *a -= x);
+                } else {
+                    hi.iter_mut().zip(&t[..N - j]).for_each(|(a, &x)| *a -= x);
+                    lo.iter_mut().zip(&t[N - j..]).for_each(|(a, &x)| *a += x);
+                }
+            }
+            std::array::from_fn(|i| {
+                let x = (self.az[r][i] - acc[i]) as i64;
+                use_hint(self.h[r][i], x.rem_euclid(Q))
+            })
+        });
+        shake256(&[&self.mu, &w1_encode(&w1)], CT_LEN)
+    }
 }
 pub fn verify_internal(pk: &[u8], mp: &[&[u8]], sig: &[u8], lax: Lax) -> bool {
     pk.len() == PK_LEN && verify_mu(pk, &mu_of(&shake256(&[pk], 64), mp), sig, lax)
 }
-/// Alg 8 from a given μ (any length; the honest one is 64 bytes, H(tr ‖ M′)).
-pub fn verify_mu(pk: &[u8], mu: &[u8], sig: &[u8], lax: Lax) -> bool {
-    if pk.len() != PK_LEN || sig.len() != SIG_LEN {
-        return false;
-    }
+/// Where Alg 8 rejects a signature, in its order: the hint encoding (sigDecode), the norm of z, the
+/// comparison of c̃ (with how many leading bytes c̃ and c̃′ share), or not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Hint,
+    Norm,
+    Ctilde { common_prefix: usize },
+    Valid,
+}
+/// [`Stage`] of (pk, μ, sig) under `lax`.
+pub fn classify_mu(pk: &[u8], mu: &[u8], sig: &[u8], lax: Lax) -> Stage {
+    assert!(pk.len() == PK_LEN && sig.len() == SIG_LEN);
     let ct = &sig[..CT_LEN];
     let z = z_decode(&sig[CT_LEN..CT_LEN + Z_LEN]);
     let Some(h) = hint_unpack(&sig[CT_LEN + Z_LEN..], lax.hint) else {
-        return false;
+        return Stage::Hint;
     };
-    let p = pk_expand(pk);
-    let ctp = ct_prime(&p, mu, ct, &az_hat(&p, &z), &h);
     let zn = z.iter().flatten().map(|x| x.abs()).max().unwrap();
+    if !lax.no_norm && zn >= GAMMA1 - BETA {
+        return Stage::Norm;
+    }
+    let p = pk_expand_with(pk, lax.expand_a_le_q);
+    let ctp = ct_prime_with(&p, mu, ct, &az_hat(&p, &z), &h, lax.use_hint_ge);
     let n = lax.prefix.unwrap_or(CT_LEN);
-    (lax.no_norm || zn < GAMMA1 - BETA) && ct[..n] == ctp[..n]
+    let common = ct.iter().zip(&ctp).take_while(|(a, b)| a == b).count();
+    if common >= n {
+        Stage::Valid
+    } else {
+        Stage::Ctilde {
+            common_prefix: common,
+        }
+    }
+}
+/// [`Stage`] of a pure-mode, empty-context (pk, msg, sig), FIPS 204.
+pub fn classify(pk: &[u8], msg: &[u8], sig: &[u8]) -> Stage {
+    let mu = mu_of(&shake256(&[pk], 64), &[&[0, 0], msg]);
+    classify_mu(pk, &mu, sig, Lax::default())
+}
+/// Alg 8 from a given μ (any length; the honest one is 64 bytes, H(tr ‖ M′)).
+pub fn verify_mu(pk: &[u8], mu: &[u8], sig: &[u8], lax: Lax) -> bool {
+    pk.len() == PK_LEN && sig.len() == SIG_LEN && classify_mu(pk, mu, sig, lax) == Stage::Valid
 }
 /// Alg 3 ML-DSA.Verify, pure mode.
 pub fn verify(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8], lax: Lax) -> bool {
@@ -671,7 +864,7 @@ pub fn wrap_hinted_coefs(pk: &[u8], sig: &[u8]) -> usize {
     if pk.len() != PK_LEN || sig.len() != SIG_LEN {
         return 0;
     }
-    let Some(h) = hint_unpack(&sig[CT_LEN + Z_LEN..], false) else {
+    let Some(h) = hint_unpack(&sig[CT_LEN + Z_LEN..], HintRead::Strict) else {
         return 0;
     };
     let p = pk_expand(pk);
@@ -701,6 +894,71 @@ pub enum EdgeKind {
     HintLightest,
     /// A hinted coefficient at which Decompose wraps (r⁺ − r0 = q − 1).
     DecomposeWrap,
+}
+
+/// Rounding boundaries of the verifier's w'approx that honest signatures meet only now and then, for
+/// `Sk::search_boundary`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    /// A hinted coefficient whose low part is exactly +γ2, the top of Decompose's (−γ2, γ2] (UseHint
+    /// moves up; a verifier that rounds the tie the other way gets another r1). About 1 honest
+    /// signature in 400.
+    R0Gamma2Hinted,
+    /// A coefficient equal to q − γ2, the first value where Decompose wraps (r1 = 0, r0 = −γ2): a
+    /// verifier whose wrap test is off by one there gets r1 = 44. About 1 honest signature in 3,000.
+    WrapStart,
+}
+impl Boundary {
+    fn met_by(self, wa: &Vecp<K>, h: &Hint) -> bool {
+        (0..K).any(|r| {
+            (0..N).any(|i| match self {
+                Boundary::R0Gamma2Hinted => h[r][i] && decompose(wa[r][i]).1 == GAMMA2,
+                Boundary::WrapStart => wa[r][i] == Q - GAMMA2,
+            })
+        })
+    }
+    /// Whether the signature's w'approx (as a verifier recomputes it) meets the boundary. False for a
+    /// signature whose hint does not decode.
+    pub fn met_by_signature(self, pk: &[u8], sig: &[u8]) -> bool {
+        let Some(h) = hint_unpack(&sig[CT_LEN + Z_LEN..], HintRead::Strict) else {
+            return false;
+        };
+        let p = pk_expand(pk);
+        let z = z_decode(&sig[CT_LEN..CT_LEN + Z_LEN]);
+        self.met_by(&w_approx(&p, &sig[..CT_LEN], &az_hat(&p, &z)), &h)
+    }
+}
+
+/// What `Sk::search_pinned` pins at one coefficient of w'approx.
+#[derive(Clone, Copy, Debug)]
+enum Pin {
+    /// w'approx = r1·2γ2 (r0 = 0), r1 in 1..=42, h = 1; committed w1 r1 − 1 (FIPS's answer: valid) or,
+    /// `up`, r1 + 1 (what a verifier with `r0 >= 0` computes: invalid).
+    UseHintZero { up: bool },
+    /// w'approx = (2r1 + 1)·γ2 (r0 = +γ2, the top of the interval), r1 in 0..=42, h = 1; committed
+    /// w1 r1 + 1. Valid.
+    R0Gamma2Hinted,
+    /// w'approx = q − γ2 (Decompose's wrap: r1 = 0, r0 = −γ2), h = 0; committed w1 0. Valid.
+    WrapStart,
+}
+impl Pin {
+    /// For a coefficient of w, the nearest target value of w'approx this pin can use there, the hint
+    /// bit and the committed w1; None where the pin cannot use the coefficient.
+    fn pick(self, w: i64) -> Option<(i64, bool, i64)> {
+        match self {
+            Pin::UseHintZero { up } => {
+                let r1 = high_bits(w);
+                (1..=42)
+                    .contains(&r1)
+                    .then(|| (r1 * 2 * GAMMA2, true, if up { r1 + 1 } else { r1 - 1 }))
+            }
+            Pin::R0Gamma2Hinted => {
+                let j = w / (2 * GAMMA2);
+                (j <= 42).then(|| ((2 * j + 1) * GAMMA2, true, j + 1))
+            }
+            Pin::WrapStart => Some((Q - GAMMA2, false, 0)),
+        }
+    }
 }
 
 /// The shapes `Sk::search_norm` finds: signatures whose z the norm check rejects.
@@ -867,6 +1125,226 @@ impl Sk {
             if let Some(s) = found {
                 return (msg, s);
             }
+        }
+    }
+
+    /// The coefficient-domain t0 − s2 (so that w'approx = w + c·(t0 − s2)).
+    fn t0_minus_s2(&self) -> Vecp<K> {
+        std::array::from_fn(|r| psub(&intt(&self.t0_hat[r]), &intt(&self.s2_hat[r])))
+    }
+
+    /// A signature with a hint bit set where UseHint meets r0 = 0 exactly (review finding 6): `up` false
+    /// gives a valid one a verifier with `r0 >= 0` rejects, `up` true an invalid one it accepts. See
+    /// `search_pinned`. Returns (msg, sig).
+    pub fn search_use_hint_zero(&self, up: bool, rng: &mut ChaCha20Rng) -> (Vec<u8>, Vec<u8>) {
+        self.search_pinned(Pin::UseHintZero { up }, rng)
+    }
+
+    /// A valid signature whose w'approx meets `boundary` at one coefficient. See `search_pinned`.
+    pub fn search_boundary(&self, boundary: Boundary, rng: &mut ChaCha20Rng) -> (Vec<u8>, Vec<u8>) {
+        self.search_pinned(
+            match boundary {
+                Boundary::R0Gamma2Hinted => Pin::R0Gamma2Hinted,
+                Boundary::WrapStart => Pin::WrapStart,
+            },
+            rng,
+        )
+    }
+
+    /// A signature whose w'approx = w + c·(t0 − s2) is pinned to an exact value at one coefficient, with
+    /// a hint bit and a committed w1 there of `pin`'s choosing (no honest signer makes these: they need
+    /// ‖c·t0‖ near 0 or a w1 the signer's w does not round to). The signer does what an honest one does
+    /// except that, at the coefficient whose w is nearest `pin`'s target (`Pin::pick`), it commits `pin`'s
+    /// w1 into c̃, and draws messages until w'approx there is exactly the target; it then sets `pin`'s
+    /// hint bit there and keeps the signature if every other coefficient's honest hint recovers its w1
+    /// and ‖z‖∞ < γ1 − β (a y with any coefficient within 64 of a bound is redrawn first, so nearly
+    /// every hit is kept). About 1 in 80,000 messages hits; the messages are drawn on all cores with
+    /// `first_hit`, so the result does not depend on their number (tens of ms). Returns (msg, sig).
+    fn search_pinned(&self, pin: Pin, rng: &mut ChaCha20Rng) -> (Vec<u8>, Vec<u8>) {
+        let e_poly = self.t0_minus_s2();
+        let s1: Vecp<L> = self.s1_hat.map(|p| intt(&p));
+        let s2: Vecp<K> = self.s2_hat.map(|p| intt(&p));
+        let t0: Vecp<K> = self.t0_hat.map(|p| intt(&p));
+        loop {
+            let y_seed = rnd32(rng);
+            let sub = rnd32(rng);
+            let y = expand_mask(&shake256(&[&self.key, &y_seed], 64), 0);
+            let y_hat = y.map(|p| ntt(&p));
+            let w: Vecp<K> = std::array::from_fn(|r| {
+                let mut acc = [0i64; N];
+                for (a, yh) in self.a_hat[r].iter().zip(y_hat.iter()) {
+                    acc = padd(&acc, &pmul(a, yh));
+                }
+                intt(&acc)
+            });
+            let w1 = w.map(|p| p.map(high_bits));
+            // Keep only a y for which (nearly) every c gives a z under the bound and leaves w − cs2 in w's
+            // interval (‖cs1‖∞, ‖cs2‖∞ ≤ 2τ; 64 is about 7 sd): else nearly every hit would be thrown away.
+            const MARGIN: i64 = 64;
+            if y.iter().flatten().any(|&x| mpm(x, Q).abs() >= ZB - MARGIN)
+                || w.iter()
+                    .flatten()
+                    .any(|&x| low_bits(x).abs() >= GAMMA2 - MARGIN)
+            {
+                continue;
+            }
+            let ((tr_, ti), (target, h_target, commit)) = (0..K)
+                .flat_map(|r| (0..N).map(move |i| (r, i)))
+                .filter_map(|(r, i)| pin.pick(w[r][i]).map(|p| ((r, i), p)))
+                .min_by_key(|&((r, i), (target, _, _))| (w[r][i] - target).abs())
+                .unwrap();
+            let mut w1s = w1;
+            w1s[tr_][ti] = commit;
+            let w1_enc = w1_encode(&w1s);
+            let max_attempts = 1u64 << 22;
+            let hit = first_hit(max_attempts, |k| {
+                let mut arng = attempt_rng(&sub, k);
+                let mut msg = vec![0u8; 32];
+                arng.fill_bytes(&mut msg);
+                let mu = mu_pure(self, &msg);
+                let ct = shake256(&[&mu, &w1_enc], CT_LEN);
+                let c = sample_in_ball(&ct);
+                // (c·(t0 − s2))[tr_][ti], negacyclic, over c's 39 non-zero coefficients.
+                let mut e = 0i64;
+                for (j, &cj) in c.iter().enumerate() {
+                    if cj == 0 {
+                        continue;
+                    }
+                    let sgn = if cj == 1 { 1 } else { -1 };
+                    let (idx, wrap) = if j <= ti {
+                        (ti - j, 1)
+                    } else {
+                        (ti + N - j, -1)
+                    };
+                    e += sgn * wrap * e_poly[tr_][idx];
+                }
+                if md(w[tr_][ti] + e, Q) != target {
+                    return None;
+                }
+                // The whole signature, kept only if everything else is as an honest one's.
+                let c_hat = ntt(&c);
+                let mut z = [[0i64; N]; L];
+                for r in 0..L {
+                    let cs1 = intt(&pmul(&c_hat, &ntt(&s1[r])));
+                    for i in 0..N {
+                        z[r][i] = mpm(y[r][i] + cs1[i], Q);
+                    }
+                }
+                if inf_norm(&z) >= ZB {
+                    return None;
+                }
+                let mut h = [[false; N]; K];
+                for r in 0..K {
+                    let cs2 = intt(&pmul(&c_hat, &ntt(&s2[r])));
+                    let ct0 = intt(&pmul(&c_hat, &ntt(&t0[r])));
+                    for i in 0..N {
+                        let wa = md(w[r][i] - cs2[i] + ct0[i], Q);
+                        let pinned = (r, i) == (tr_, ti);
+                        h[r][i] = if pinned {
+                            h_target
+                        } else {
+                            make_hint(md(-ct0[i], Q), wa)
+                        };
+                        if pinned {
+                            // FIPS's UseHint at the pinned value gives the committed w1 (for
+                            // UseHintZero{up: false} r1 − 1: r0 = 0 is not > 0), except for
+                            // UseHintZero{up: true}, which commits what `r0 >= 0` computes.
+                            debug_assert_eq!(wa, target);
+                            debug_assert!(
+                                matches!(pin, Pin::UseHintZero { up: true })
+                                    || use_hint(h_target, wa) == commit
+                            );
+                        } else if use_hint(h[r][i], wa) != w1[r][i] {
+                            return None;
+                        }
+                    }
+                }
+                if h.iter().flatten().filter(|&&b| b).count() > OMEGA {
+                    return None;
+                }
+                let mut sig = ct;
+                sig.extend(z_encode(&z));
+                sig.extend(hint_pack(&h));
+                Some((msg, sig))
+            });
+            if let Some((_, (msg, sig))) = hit {
+                return (msg, sig);
+            }
+        }
+    }
+
+    /// The first honest signing candidate for `mu` (hedged with `rnd`): its z and h, as any signature's.
+    pub fn honest_candidate(&self, mu: &[u8], rnd: &[u8; 32]) -> (Vec<u8>, [[i64; N]; L], Hint) {
+        let mut out = None;
+        sign_loop(self, mu, rnd, true, &mut |c| {
+            out = Some((c.ct.clone(), c.z, c.h));
+            true
+        })
+        .expect("kappa exhausted");
+        out.unwrap()
+    }
+}
+
+/// The ρ of the key ML-DSA-44 KeyGen makes from ξ.
+pub fn rho_of(xi: &[u8; 32]) -> Vec<u8> {
+    shake256(&[xi, &[K as u8, L as u8]], 32)
+}
+
+/// A ChaCha20 stream for attempt `k` of a search seeded with `sub`: attempts are independent, so a
+/// search can run them on many threads and still be a function of its seed ([`first_hit`]).
+pub fn attempt_rng(sub: &[u8; 32], k: u64) -> ChaCha20Rng {
+    let mut r = ChaCha20Rng::from_seed(*sub);
+    r.set_stream(k);
+    r
+}
+
+/// The least k < `limit` for which `f(k)` is Some, with its value, tried on every core; None if there is
+/// none. Deterministic: whatever the number of threads, the result is the first hit in k's order.
+pub fn first_hit<T: Send>(limit: u64, f: impl Fn(u64) -> Option<T> + Sync) -> Option<(u64, T)> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    first_hit_on(threads, limit, f)
+}
+
+/// [`first_hit`] on `threads` threads (the same result).
+pub fn first_hit_on<T: Send>(
+    threads: usize,
+    limit: u64,
+    f: impl Fn(u64) -> Option<T> + Sync,
+) -> Option<(u64, T)> {
+    let threads = threads.max(1) as u64;
+    let best = AtomicU64::new(u64::MAX);
+    let found: Mutex<Option<(u64, T)>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let (f, best, found) = (&f, &best, &found);
+            s.spawn(move || {
+                let mut k = t;
+                while k < limit && k < best.load(Ordering::Relaxed) {
+                    if let Some(v) = f(k) {
+                        let mut g = found.lock().unwrap();
+                        if g.as_ref().is_none_or(|(j, _)| k < *j) {
+                            *g = Some((k, v));
+                            best.fetch_min(k, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    k += threads;
+                }
+            });
+        }
+    });
+    found.into_inner().unwrap()
+}
+
+/// A key whose ExpandA meets `want` ([`rej_scan`]): ξ drawn per attempt until it does. Returns ξ.
+pub fn search_rho(rng: &mut ChaCha20Rng, want: impl Fn(&RejScan) -> bool + Sync) -> [u8; 32] {
+    loop {
+        let sub = rnd32(rng);
+        if let Some((_, xi)) = first_hit(1 << 20, |k| {
+            let xi = rnd32(&mut attempt_rng(&sub, k));
+            want(&rej_scan(&rho_of(&xi))).then_some(xi)
+        }) {
+            return xi;
         }
     }
 }

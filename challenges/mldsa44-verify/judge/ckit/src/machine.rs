@@ -994,7 +994,7 @@ pub fn x86_problem(insn: &Insn) -> Option<String> {
     let direct_operand = ops
         .split_whitespace()
         .next()
-        .is_some_and(|t| u64::from_str_radix(t, 16).is_ok());
+        .is_some_and(|t| hex_target(t).is_some());
     let jump = m == "jmp" || m == "call" || m.starts_with("jmp") || m.starts_with("call");
     if branch == Some(false) || (jump && !direct_operand) {
         return Some(format!(
@@ -1163,7 +1163,15 @@ pub fn branch_target(arch: &str, insn: &Insn) -> Option<u64> {
             ops.rsplit(',').next()?.split_whitespace().next()?
         }
     };
-    u64::from_str_radix(target, 16).ok()
+    hex_target(target)
+}
+
+/// A direct branch's operand as objdump prints it: bare hex with symbols
+/// (`1209 <f+0x1>`), `0x`-prefixed hex in a raw listing (`-b binary`, where
+/// there are none: `0x2dc7`). Anything else (a register, a memory operand, a
+/// far `seg:off`) is None.
+fn hex_target(t: &str) -> Option<u64> {
+    u64::from_str_radix(t.strip_prefix("0x").unwrap_or(t), 16).ok()
 }
 
 /// Valgrind's client-request preamble (`valgrind.h` 3.22,
@@ -1755,6 +1763,37 @@ Disassembly of section .data:
   10:\t11 c3                                           \tadc    ebx,eax
 ";
 
+    /// A raw listing (`-b binary`, the Mach-O and COFF sweep) has no symbols,
+    /// so objdump prints a direct target as `0x…`: still a direct branch.
+    #[test]
+    fn raw_listings_direct_branches_are_direct() {
+        let raw = "
+Disassembly of section .data:
+
+0000000000000000 <.data>:
+   0:\te9 d1 01 00 00                                  \tjmp    0x1d6
+   5:\te8 00 00 00 00                                  \tcall   0xa
+   a:\t74 02                                           \tje     0xe
+   c:\t90                                              \tnop
+   d:\t90                                              \tnop
+   e:\tc3                                              \tret
+";
+        assert_eq!(check_disassembly("x86_64", raw), Vec::<String>::new());
+        let indirect = "
+Disassembly of section .data:
+
+0000000000000000 <.data>:
+   0:\tff e0                                           \tjmp    rax
+   2:\tff 15 00 10 00 00                               \tcall   QWORD PTR [rip+0x1000]        # 0x1008
+";
+        let p = check_disassembly("x86_64", indirect);
+        assert_eq!(
+            p.iter().filter(|x| x.contains("indirect or far")).count(),
+            2,
+            "{p:?}"
+        );
+    }
+
     #[test]
     fn decode_must_not_depend_on_symbols() {
         let syms = [("f".to_string(), 0), ("g".to_string(), 2)];
@@ -1977,6 +2016,9 @@ Disassembly of section .text:
             ("x86_64", "jmp    1209 <f+0x1>", Some(0x1209)),
             ("x86_64", "jne    20 <f+0x20>", Some(0x20)),
             ("x86_64", "call   1030 <memcpy@plt>", Some(0x1030)),
+            ("x86_64", "jmp    0x2dc7", Some(0x2dc7)),
+            ("x86_64", "call   0x2c9b", Some(0x2c9b)),
+            ("x86_64", "call   0x10:0x2c9b", None),
             ("x86_64", "notrack jmp rax", None),
             (
                 "x86_64",
