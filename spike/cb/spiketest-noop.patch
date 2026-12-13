@@ -1,0 +1,12 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: spike: a comment only, to rehearse the gate and a paired score through cb
+
+diff --git a/src/pqverify.c b/src/pqverify.c
+--- a/src/pqverify.c
++++ b/src/pqverify.c
+@@ -1,3 +1,4 @@
++/* spike: a change that changes no code (the cb rehearsal). */
+ /*
+  * mldsa44_verify (pqverify.h) over mldsa-native v2.1.0, portable C backend,
+  * built as one compilation unit: this file is the only top-level .c of the

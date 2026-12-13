@@ -18,4 +18,27 @@ tail -60 "$O/preflight.log" | cut -c1-400
 step "score baseline" scripts/ci/score.sh baseline mldsa44-verify 2> "$O/score-baseline.err"
 tail -15 "$O/score-baseline.err" | cut -c1-300
 [ -f score.json ] && { cp score.json "$O/score-baseline.json"; jq -c '{status, value, reason, metrics}' score.json | cut -c1-1500; }
+# The rehearsal of a round: a recorded baseline, then one comment-only patch through the gate,
+# a PR score, cb pending and a paired promotion score. Local commits only (nothing is pushed).
+git config user.name spike; git config user.email spike@example.invalid
+git add -A $C; git commit -q -m "spike: the runbook's move"
+cp score.json "$O/b1.json"
+step "score baseline 2" scripts/ci/score.sh baseline mldsa44-verify 2> /dev/null; cp score.json "$O/b2.json"
+step "record baseline" cb record mldsa44-verify --stage baseline --run "$O/b1.json" --run "$O/b2.json" --commit "$(git rev-parse HEAD)" --by baseline --at "$(date -u +%FT%TZ)" > "$O/record-baseline.json"
+jq -c '{remove, entry: (.entry | {stage, status, value, reason})}' "$O/record-baseline.json" | cut -c1-400
+git add -A $C; git commit -q -m "spike: baseline recorded"; BASE=$(git rev-parse HEAD)
+cp spike/cb/spiketest-noop.patch $C/submissions/spiketest-noop.patch
+git add -A $C; git commit -q -m "spike: a submission"; HEAD_=$(git rev-parse HEAD)
+git checkout -q "$BASE"
+step "cb gate" cb gate --base "$BASE" --head "$HEAD_" --actor spiketest --out submission --json gate.json
+jq -c '{ok, slug, submission, errors}' gate.json | cut -c1-600; cp gate.json "$O/gate.json"
+step "score pr" scripts/ci/score.sh pr mldsa44-verify submission 2> "$O/score-pr.err"; tail -3 "$O/score-pr.err" | cut -c1-300
+[ -f score.json ] && { cp score.json "$O/score-pr.json"; jq -c '{status, value, reason, speedup: .metrics.speedup, guard: .metrics.guard}' score.json | cut -c1-800; }
+git checkout -q "$HEAD_"
+step "cb pending (one landed patch)" cb pending mldsa44-verify
+step "score promotion" scripts/ci/score.sh promotion mldsa44-verify spiketest-noop 2> "$O/score-promotion.err"; tail -3 "$O/score-promotion.err" | cut -c1-300
+[ -f score.json ] && { cp score.json "$O/score-promotion.json"; jq -c '{status, value, reason, speedup: .metrics.speedup, guard: .metrics.guard}' score.json | cut -c1-800; }
+step "score promotion 2" scripts/ci/score.sh promotion mldsa44-verify spiketest-noop 2> /dev/null; cp score.json "$O/score-promotion-2.json"
+step "record promotion" cb record mldsa44-verify --stage promotion --id spiketest-noop --run "$O/score-promotion.json" --run "$O/score-promotion-2.json" --commit "$HEAD_" --by spiketest --by-id 1 --pr 1 --at "$(date -u +%FT%TZ)" > "$O/record-promotion.json"
+jq -c '{remove, entry: (.entry | {stage, status, value, reason})}' "$O/record-promotion.json" | cut -c1-600
 exit 0
