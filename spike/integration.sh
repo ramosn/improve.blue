@@ -9,6 +9,10 @@ step() { local n=$1; shift; local t0=$SECONDS; "$@"; local st=$?; echo "## $n: e
 echo "## host"; uname -m; lscpu | grep -E 'Model name|^CPU\(s\)|Thread' | cut -c1-200
 echo "## wait4 rusage vs the child's CLOCK_PROCESS_CPUTIME_ID (30M iterations; then an empty child)"
 gcc -O2 -o /tmp/rusage "$PWD0/spike/rusage.c" && /tmp/rusage 30000000 10 && /tmp/rusage 0 10
+if [ "${FIX7:-0}" = 1 ]; then
+  sed -i 's/is_some_and(|t| u64::from_str_radix(t, 16).is_ok());/is_some_and(|t| u64::from_str_radix(t.trim_start_matches("0x"), 16).is_ok());/' "$C/judge/ckit/src/machine.rs"
+  echo "## fix7: spike-only machine.rs workaround applied: $(grep -c 'trim_start_matches("0x"), 16).is_ok' "$C/judge/ckit/src/machine.rs")"
+fi
 mkdir -p "$T"; cp -R "$C" "$T/ws"; cp -R "$T/ws/baseline" "$T/ws/candidate"; touchouts "$T/ws"; cd "$T/ws"
 echo "## disk before apt: $(df -BM --output=used / | tail -1)"
 case "$(uname -m)" in x86_64) NEW="gcc-13-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static";; *) NEW="binutils-x86-64-linux-gnu";; esac
@@ -28,19 +32,27 @@ if [ "${FIX7:-0}" = 1 ]; then
   echo "cpuid_fault: $(grep -o -w cpuid_fault /proc/cpuinfo | head -1)"; grep -m1 -o -w -E 'constant_tsc|nonstop_tsc' /proc/cpuinfo | tr '\n' ' '; echo
   ls /proc/self/task/*/schedstat >/dev/null 2>&1 && echo "schedstat: $(cat /proc/self/schedstat)" || echo "schedstat: none"
   cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null | sed 's/^/ptrace_scope /'
+  cgo() { [ "$1" = callgrind ] && echo --callgrind-out-file=/dev/null; }
   F=/tmp/f7; mkdir -p $F; gcc-13 -std=c99 -O2 "$C/judge/c/pqvbox_probe.c" -o $F/probe -lpthread
   gcc-13 -std=c99 -O2 "$PWD0/spike/fix7/pqvbox-old.c" -o $F/pqvbox-old
   judge/bin/cases --raw verify 1 | head -c $((3764*8)) > $F/c8
   echo "## fix7: the log probes under the OLD launcher (4ecb141): a forged line in the log the judge read?"
-  for tool in memcheck callgrind; do for m in logfd logdup logproc logexec exec; do
-    d=$(mktemp -d); $F/pqvbox-old valgrind "$d" --tool=$tool -q $F/probe $m > $F/o 2> $F/e; st=$?
+  for tool in memcheck callgrind; do for m in nofile logfd logdup logproc logexec exec; do
+    d=$(mktemp -d); $F/pqvbox-old valgrind "$d" --tool=$tool -q $(cgo $tool) $F/probe $m > $F/o 2> $F/e; st=$?
     echo "old $tool $m: exit $st out=$(tr '\n' ' ' < $F/o) forged=$(grep -c '== Collected : 1$' $F/e)"; rm -rf "$d"
   done; done
   $F/pqvbox-old asan $F/probe exec > $F/o 2>&1; echo "old asan exec: exit $? $(tr '\n' ' ' < $F/o | cut -c1-200)"
   echo "## fix7: the same under the NEW launcher"
-  for tool in memcheck callgrind; do for m in ok logfd logdup logproc logexec exec execld bigfile bigmem; do
+  echo "## fix7: strace of the new launcher (memcheck ok) and of a sandboxed check"
+  d=$(mktemp -d); mkdir -m 700 $d/tmp; : > $d/log; chmod 600 $d/log
+  strace -f -o $F/st judge/bin/pqvbox valgrind "$d/tmp" "$d/log" --tool=memcheck -q $F/probe ok < /dev/null > /dev/null 2>&1; echo "exit $?"
+  grep -n -B3 "SIGSYS\|killed by" $F/st | tail -12 | cut -c1-220; tail -5 $d/log
+  strace -f -o $F/st2 judge/bin/ref/gcc native check < $F/c8 > $F/o2 2>&1; echo "runner check exit $?: $(head -c 120 $F/o2 | tr '\n' ' ')"
+  grep -n -B3 "SIGSYS\|killed by" $F/st2 | tail -12 | cut -c1-220
+  grep -c execveat $F/st2; grep -m3 "clock_gettime\|munmap" $F/st2 | cut -c1-160
+  for tool in memcheck callgrind; do for m in ok nofile logfd logdup logproc logexec exec execld bigfile bigmem; do
     d=$(mktemp -d); mkdir -m 700 $d/tmp; : > $d/log; chmod 600 $d/log
-    judge/bin/pqvbox valgrind "$d/tmp" "$d/log" --tool=$tool -q $F/probe $m > $F/o 2> $F/e; st=$?
+    judge/bin/pqvbox valgrind "$d/tmp" "$d/log" --tool=$tool -q $(cgo $tool) $F/probe $m > $F/o 2> $F/e; st=$?
     echo "new $tool $m: exit $st out=$(tr '\n' ' ' < $F/o) forged=$(grep -c '== Collected : 1$' $d/log) log: $(grep -v '^==[0-9]*== *$' $d/log | tail -3 | tr '\n' '|' | cut -c1-300) err: $(tail -c 200 $F/e | tr '\n' '|')"; rm -rf "$d"
   done; done
   for m in ok exec execld bigfile bigmem; do judge/bin/pqvbox asan $F/probe $m > $F/o 2>&1; echo "new asan $m: exit $? $(tr '\n' ' ' < $F/o | cut -c1-200)"; done
@@ -62,6 +74,10 @@ if [ "${FIX7:-0}" = 1 ]; then
   ladder "gcc-13 -fsanitize=address -c runner.c" gcc-13 -std=c99 -O1 -fsanitize=address -I"$C/judge/c/include" -c "$C/judge/c/runner.c" -o /tmp/f7/r.o
   ladder "objdump -d ref/gcc" objdump -d judge/bin/ref/gcc
   ladder "ld (gcc-13 link of ref objects)" gcc-13 -o /tmp/f7/a.out /tmp/f7/r.o -fsanitize=address
+  for a in 2048 4096 8192; do
+    if prlimit --as=$((a*1024*1024)) -- ./build.sh > /dev/null 2>&1; then echo "ladder whole build.sh (judge included): $a MiB"; break; fi
+    echo "ladder whole build.sh: fails at $a MiB"
+  done
   echo "## fix7: largest build outputs (bytes)"; ls -lS .bin judge/bin/ref judge/bin 2>/dev/null | sort -k5 -n -r | head -5 | awk '{print $5, $9}'
 fi
 if [ "${PLACE:-0}" = 1 ]; then
