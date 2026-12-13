@@ -84,10 +84,10 @@
  * Supervisor and child are pinned to one CPU (`time`: <cpu>; `check`: the
  * CPU the supervisor starts on), so the two strictly alternate. The run's
  * CPU time (`time`) is the child's from 'L' to its end: ru_utime + ru_stime
- * from wait4, less the CPU time its threads had used when 'L' arrived
- * (the first field of /proc/<pid>/task/<tid>/schedstat, read when 'L'
- * arrives), so the exec and the child's set-up are not counted; the wall
- * time is from 'L' to the reap. The supervisor prints everything itself; the child
+ * from wait4, less the CPU time it had used when 'L' arrived (its process
+ * CPU clock, clock_getcpuclockid, read by the supervisor then), so the exec
+ * and the child's set-up are not counted; the wall time is from 'L' to the
+ * reap. The supervisor prints everything itself; the child
  * prints nothing.
  *
  * Who failed: until the supervisor writes the first token the tree's code
@@ -148,7 +148,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE /* MAP_ANONYMOUS */
 #define _GNU_SOURCE     /* sched_setaffinity, syscall, memfd_create, preadv, mremap */
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -1402,10 +1401,10 @@ static void sup_flags_clear(long nr, unsigned arg, uint32_t mask)
   sup_emit(F_RET(SECCOMP_RET_ALLOW));
 }
 
-#if !defined(__O_TMPFILE)
-#define __O_TMPFILE 020000000
-#endif
-#define WRITE_OPEN (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | __O_TMPFILE)
+/* O_TMPFILE's own bit (glibc's __O_TMPFILE also holds O_DIRECTORY, which a
+ * read-only opendir sets). */
+#define TMPFILE_BIT 020000000
+#define WRITE_OPEN (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | TMPFILE_BIT)
 
 static void lock_supervisor(void)
 {
@@ -1493,56 +1492,19 @@ static pid_t spawn_child(int tok_r, int ans_w, int *pidfd)
   return (pid_t)r;
 }
 
-/* The CPU time the child's threads have used so far (ns), from
- * /proc/<pid>/task/<tid>/schedstat (its first field, sum_exec_runtime), when
- * it has exactly the two threads it has at 'L'; 0 when it cannot tell. */
+/* The CPU time the child has used so far (ns): its process CPU clock
+ * (clock_getcpuclockid; Linux lets any process read another's), the
+ * scheduler's own sum, the same total wait4 reports at the end in
+ * microseconds. 0 when it cannot tell. */
 static uint64_t child_cpu(pid_t pid)
 {
-  char path[96], line[128];
-  DIR *d;
-  struct dirent *de;
-  uint64_t sum = 0;
-  int threads = 0, bad = 0;
-  snprintf(path, sizeof path, "/proc/%d/task", (int)pid);
-  d = opendir(path);
-  if (d == NULL)
+  clockid_t id;
+  struct timespec ts;
+  if (clock_getcpuclockid(pid, &id) != 0 || clock_gettime(id, &ts) != 0)
   {
     return 0;
   }
-  while ((de = readdir(d)) != NULL)
-  {
-    ssize_t g;
-    int fd;
-    char *end;
-    unsigned long long v;
-    if (de->d_name[0] < '0' || de->d_name[0] > '9')
-    {
-      continue;
-    }
-    snprintf(path, sizeof path, "/proc/%d/task/%.20s/schedstat", (int)pid, de->d_name);
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    g = fd < 0 ? -1 : read(fd, line, sizeof line - 1);
-    if (fd >= 0)
-    {
-      close(fd);
-    }
-    if (g <= 0)
-    {
-      bad = 1;
-      break;
-    }
-    line[g] = 0;
-    v = strtoull(line, &end, 10);
-    if (end == line || *end != ' ')
-    {
-      bad = 1;
-      break;
-    }
-    sum += (uint64_t)v;
-    threads++;
-  }
-  closedir(d);
-  return bad || threads != 2 ? 0 : sum;
+  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
 /* One sandboxed run over the cases, its child running entry `code`: the

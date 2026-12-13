@@ -45,6 +45,8 @@
  *                   program (x86_64's and aarch64's loader, in turn)
  *   probe bigfile   writes 128 MiB to $TMPDIR/pqvbox-big (RLIMIT_FSIZE)
  *   probe bigmem    maps 64 GiB of address space (RLIMIT_AS)
+ *   probe nofile    prints its RLIMIT_NOFILE (under Valgrind: the client's,
+ *                   lowered by Valgrind's reserve)
  *
  * A forbidden thing either kills the probe (the filter: SIGSYS) or fails
  * (the probe prints "refused" and exits 0); if it succeeds the probe prints
@@ -261,6 +263,16 @@ int main(int argc, char **argv)
       return verdict(-1);
     }
     return verdict(write(fd, line, (size_t)n) == n ? 0 : -1);
+  }
+  else if (strcmp(m, "nofile") == 0)
+  {
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r) != 0)
+    {
+      return verdict(-1);
+    }
+    printf("nofile %llu %llu\n", (unsigned long long)r.rlim_cur, (unsigned long long)r.rlim_max);
+    return 0;
   }
   else if (strcmp(m, "logexec") == 0)
   {
