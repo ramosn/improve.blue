@@ -451,10 +451,13 @@ struct Image {
     cmdline: Vec<u8>,
     environ: Vec<u8>,
     fds: Vec<String>,
-    /// The mappings' permissions and names, sorted: not their addresses,
-    /// nor their order, which address-space randomisation decides per exec
-    /// (measured: an anonymous pair lands below or above libc, either way
-    /// round in either mode).
+    /// The mappings, sorted: each named one's permissions and name, once;
+    /// for the unnamed ones, each permission's total size in bytes. Not
+    /// their addresses, order or number, which address-space randomisation
+    /// decides per exec (measured: an anonymous pair lands below or above
+    /// libc, either way round in either mode, and two unnamed mappings that
+    /// land next to each other with the same permissions are one line of
+    /// /proc/<pid>/maps).
     maps: Vec<String>,
 }
 
@@ -465,13 +468,27 @@ fn image_of(pid: u32) -> Option<Image> {
         .collect();
     fds.sort();
     let text = String::from_utf8(proc_file(pid, "maps")?).ok()?;
-    let mut maps = text
-        .lines()
-        .map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            format!("{} {}", f[1], f.get(5).copied().unwrap_or(""))
-        })
-        .collect::<Vec<_>>();
+    let mut named = std::collections::BTreeSet::new();
+    let mut unnamed = std::collections::BTreeMap::new();
+    for l in text.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        match f.get(5) {
+            Some(name) => {
+                named.insert(format!("{} {name}", f[1]));
+            }
+            None => {
+                let (lo, hi) = f[0].split_once('-')?;
+                let size = u64::from_str_radix(hi, 16).ok()? - u64::from_str_radix(lo, 16).ok()?;
+                *unnamed.entry(f[1].to_string()).or_insert(0u64) += size;
+            }
+        }
+    }
+    let mut maps: Vec<String> = named.into_iter().collect();
+    maps.extend(
+        unnamed
+            .iter()
+            .map(|(p, n)| format!("{p} unnamed, {n} bytes")),
+    );
     maps.sort();
     Some(Image {
         cmdline: proc_file(pid, "cmdline")?,
