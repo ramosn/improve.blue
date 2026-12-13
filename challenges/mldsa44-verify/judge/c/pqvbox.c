@@ -113,10 +113,10 @@
 /* The largest file any run may write (RLIMIT_FSIZE): Valgrind's log and its
  * temporary file are a few KiB. */
 #define FILE_LIMIT (64ULL << 20)
-/* RLIMIT_AS of the qemu and valgrind profiles (FIX7-NOTES: measured on the
- * runners). */
-#define QEMU_AS_LIMIT (16ULL << 30)
-#define VALGRIND_AS_LIMIT (32ULL << 30)
+/* RLIMIT_AS of the qemu and valgrind profiles: the reference's runs pass
+ * under 256 MiB on every runner measured (FIX7-NOTES.md); 32 times that. */
+#define QEMU_AS_LIMIT (8ULL << 30)
+#define VALGRIND_AS_LIMIT (8ULL << 30)
 /* The Landlock ABI every profile requires: 3 handles truncation, without
  * which an open(O_RDONLY | O_TRUNC) could truncate any file the user may
  * write. */

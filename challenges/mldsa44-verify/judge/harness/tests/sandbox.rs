@@ -535,19 +535,17 @@ fn watch(exe: &Path, mode: &'static str, children: u32) -> Vec<Seen> {
                 .into_iter()
                 .filter(|(l, _)| l.contains("pqv-slot"))
                 .collect();
-            assert_eq!(slots.len(), 1, "{c}: {:?}", image.maps);
-            assert_eq!(
-                slots[0].0.split_whitespace().nth(1),
-                Some("r--s"),
-                "{c}: the slot is mapped read-only"
-            );
-            let slot_inode: u64 = slots[0]
-                .0
-                .split_whitespace()
-                .nth(4)
-                .and_then(|i| i.parse().ok())
-                .unwrap_or(0);
-            let slot = &slots[0].1;
+            // Its fields and the guard pages between them: one memfd, never
+            // writable (r--s fields, ---s guards).
+            assert!(!slots.is_empty(), "{c}: {:?}", image.maps);
+            let field = |l: &str, k: usize| l.split_whitespace().nth(k).unwrap_or("").to_string();
+            for (l, _) in &slots {
+                let perms = field(l, 1);
+                assert!(perms == "r--s" || perms == "---s", "{c}: {l}");
+                assert_eq!(field(l, 4), field(&slots[0].0, 4), "{c}: one memfd");
+            }
+            let slot_inode: u64 = field(&slots[0].0, 4).parse().unwrap_or(0);
+            let slot: Vec<u8> = slots.iter().flat_map(|(_, b)| b.clone()).collect();
             let slot_cases = (0..n)
                 .filter(|i| {
                     let mut m = MARK.to_vec();

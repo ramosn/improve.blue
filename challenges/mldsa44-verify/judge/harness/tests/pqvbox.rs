@@ -96,8 +96,12 @@ fn victim(probe: &Path) -> PathBuf {
 
 fn outcome(o: &ckit::proc::Out) -> Outcome {
     let out = String::from_utf8_lossy(&o.stdout);
+    let log = String::from_utf8_lossy(&o.stderr);
     match (o.signal, o.status, out.as_ref()) {
         (Some(SIGSYS), _, _) => Outcome::Killed,
+        // Valgrind following a client's exec (--trace-children=yes) that
+        // Landlock refused: it cannot recover, and exits 101.
+        (None, Some(101), "") if log.contains("EXEC FAILED") => Outcome::Refused,
         (None, Some(0), "refused\n") => Outcome::Refused,
         (None, Some(0), "allowed\n") => Outcome::Allowed,
         _ => Outcome::Other(format!("{} {out:?}", o.how())),
