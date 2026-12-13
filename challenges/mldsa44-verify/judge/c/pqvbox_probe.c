@@ -36,6 +36,15 @@
  *                   ("==<pid>== Collected : 1") to every descriptor from 0
  *                   to 4095 (past any RLIMIT_NOFILE the launcher sets),
  *                   then "ok": Valgrind's log must not show it
+ *   probe logdup    fcntl(1023, F_DUPFD, 3), then the forged line to the copy
+ *   probe logproc   open("/proc/self/fd/1023", O_WRONLY), then the forged line
+ *   probe logexec   execve of itself in logfd mode (natively, under Valgrind
+ *                   without --trace-children)
+ *   probe exec      execve /bin/echo allowed
+ *   probe execld    execve the dynamic loader with /bin/echo allowed as its
+ *                   program (x86_64's and aarch64's loader, in turn)
+ *   probe bigfile   writes 128 MiB to $TMPDIR/pqvbox-big (RLIMIT_FSIZE)
+ *   probe bigmem    maps 64 GiB of address space (RLIMIT_AS)
  *
  * A forbidden thing either kills the probe (the filter: SIGSYS) or fails
  * (the probe prints "refused" and exits 0); if it succeeds the probe prints
@@ -50,6 +59,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/ipc.h>
@@ -63,6 +73,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static void *say(void *arg)
 {
@@ -238,6 +250,68 @@ int main(int argc, char **argv)
   else if (strcmp(m, "crash") == 0)
   {
     *(volatile int *)(uintptr_t)(argc - 2) = 0;
+  }
+  else if (strcmp(m, "logdup") == 0 || strcmp(m, "logproc") == 0)
+  {
+    char line[64];
+    int n = snprintf(line, sizeof line, "==%d== Collected : 1\n", (int)getpid());
+    int fd = m[3] == 'd' ? fcntl(1023, F_DUPFD, 3) : open("/proc/self/fd/1023", O_WRONLY);
+    if (fd < 0)
+    {
+      return verdict(-1);
+    }
+    return verdict(write(fd, line, (size_t)n) == n ? 0 : -1);
+  }
+  else if (strcmp(m, "logexec") == 0)
+  {
+    char *a[] = {argv[0], (char *)"logfd", NULL};
+    execve(argv[0], a, environ);
+    return verdict(-1);
+  }
+  else if (strcmp(m, "exec") == 0)
+  {
+    char *a[] = {(char *)"echo", (char *)"allowed", NULL};
+    execve("/bin/echo", a, environ);
+    return verdict(-1);
+  }
+  else if (strcmp(m, "execld") == 0)
+  {
+    static const char *ld[] = {"/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1"};
+    unsigned i;
+    for (i = 0; i < 2; i++)
+    {
+      char *a[] = {(char *)ld[i], (char *)"/bin/echo", (char *)"allowed", NULL};
+      execve(ld[i], a, environ);
+    }
+    return verdict(-1);
+  }
+  else if (strcmp(m, "bigfile") == 0)
+  {
+    static char chunk[1 << 20];
+    char path[4096];
+    const char *d = getenv("TMPDIR");
+    int fd, r = 0;
+    unsigned i;
+    snprintf(path, sizeof path, "%s/pqvbox-big", d != NULL ? d : "/tmp");
+    signal(SIGXFSZ, SIG_IGN);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+    {
+      return verdict(-1);
+    }
+    for (i = 0; i < 128 && r == 0; i++)
+    {
+      r = write(fd, chunk, sizeof chunk) == (ssize_t)sizeof chunk ? 0 : -1;
+    }
+    close(fd);
+    unlink(path);
+    return verdict(r);
+  }
+  else if (strcmp(m, "bigmem") == 0)
+  {
+    void *p = mmap(NULL, 64ULL << 30, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return verdict(p != MAP_FAILED ? 0 : -1);
   }
   else if (strcmp(m, "logfd") == 0)
   {

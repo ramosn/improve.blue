@@ -7,9 +7,13 @@
 //! signal or trace another, open a socket, change any process's scheduling or
 //! priority or another's limits, or create, write, rename, remove or chmod a
 //! file (Valgrind: only regular files beneath a fresh scratch directory of
-//! the run's own, which the judge deletes and never reads; and /dev/null).
-//! setup.sh runs the reference under every profile, so a filter too tight for
-//! the host is the judge's failure there, never an entrant's.
+//! the run's own, which the judge deletes and never reads; and /dev/null),
+//! or execute any file but the profile's own (Landlock). Valgrind's log is a
+//! regular file the judge makes beside that scratch directory, outside it,
+//! and reads after the run: the run's [`proc::Out::stderr`] is the launcher's
+//! own stderr followed by that log. setup.sh runs the reference under every
+//! profile, so a filter too tight for the host is the judge's failure there,
+//! never an entrant's.
 
 use crate::proc;
 use crate::runner::Fail;
@@ -28,9 +32,10 @@ pub const SIGSYS: i32 = 31;
 pub enum Profile {
     /// `/usr/bin/qemu-aarch64-static <guest> ...` (x86_64 judges).
     Qemu,
-    /// `/usr/bin/valgrind --log-fd=1023 --vgdb=no ...`: its log on the run's
-    /// stderr (the client's own stderr goes to /dev/null), TMPDIR a fresh
-    /// private directory.
+    /// Valgrind's tool (`--tool=memcheck` or `--tool=callgrind` among the
+    /// options), `--log-fd=1023 --vgdb=no --trace-children=yes ...`: its log
+    /// in a file the judge reads (the client's own stderr goes to
+    /// /dev/null), TMPDIR a fresh private directory.
     Valgrind,
     /// The sanitizer build's runner, run directly.
     Asan,
@@ -91,21 +96,75 @@ pub fn run(
             launcher.display()
         )));
     }
-    let scratch = match p {
+    // Valgrind: <d>/tmp, the client's TMPDIR (Landlock lets it write
+    // there), and <d>/log, Valgrind's log (outside it: the client cannot
+    // reopen it for writing).
+    let d = match p {
         Profile::Valgrind => Some(scratch_dir().map_err(Fail::Infra)?),
         _ => None,
     };
-    let s = scratch.as_ref().map(|d| d.display().to_string());
+    let files = match &d {
+        Some(d) => Some(valgrind_files(d).map_err(|e| {
+            let _ = std::fs::remove_dir_all(d);
+            Fail::Infra(e)
+        })?),
+        None => None,
+    };
+    let names: Option<(String, String)> = files
+        .as_ref()
+        .map(|(t, l)| (t.display().to_string(), l.display().to_string()));
     let mut a: Vec<&str> = vec![p.word()];
-    if let Some(s) = &s {
-        a.push(s);
+    if let Some((t, l)) = &names {
+        a.extend([t.as_str(), l.as_str()]);
     }
     a.extend_from_slice(args);
-    let o = proc::run(&launcher.display().to_string(), &a, dir, stdin, limit);
-    if let Some(d) = &scratch {
+    let o = proc::run_limited(
+        &launcher.display().to_string(),
+        &a,
+        dir,
+        stdin,
+        limit,
+        proc::Limits::LAUNCHER,
+    );
+    let log = files.as_ref().map(|(_, l)| read_capped(l));
+    if let Some(d) = &d {
         let _ = std::fs::remove_dir_all(d);
     }
-    o.map_err(Fail::Infra)
+    let mut o = o.map_err(Fail::Infra)?;
+    if let Some(log) = log {
+        o.stderr.extend(log.map_err(Fail::Infra)?);
+    }
+    Ok(o)
+}
+
+/// In a fresh private directory `d`: `tmp/` (0700) and the empty log file
+/// `log` (0600, made new).
+fn valgrind_files(d: &Path) -> Result<(PathBuf, PathBuf), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let t = d.join("tmp");
+    let l = d.join("log");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&t)
+        .map_err(|e| format!("cannot make a scratch directory: {e}"))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&l)
+        .map_err(|e| format!("cannot make Valgrind's log file: {e}"))?;
+    Ok((t, l))
+}
+
+/// At most [`proc::OUTPUT_CAP`] bytes of file `f` (Valgrind writes it under
+/// RLIMIT_FSIZE anyway).
+fn read_capped(f: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut v = Vec::new();
+    std::fs::File::open(f)
+        .and_then(|h| h.take(proc::OUTPUT_CAP as u64).read_to_end(&mut v))
+        .map_err(|e| format!("cannot read Valgrind's log: {e}"))?;
+    Ok(v)
 }
 
 #[cfg(test)]

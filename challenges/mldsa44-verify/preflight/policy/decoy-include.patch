@@ -1,0 +1,24 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: an include through a directory the tree does not have, reaching the compiler's emmintrin.h behind an empty decoy in src/
+
+diff --git a/src/emmintrin.h b/src/emmintrin.h
+new file mode 100644
+index 0000000..e69de29
+diff --git a/src/zz_decoy.c b/src/zz_decoy.c
+new file mode 100644
+index 0000000..d5d83d4
+--- /dev/null
++++ b/src/zz_decoy.c
+@@ -0,0 +1,11 @@
++/* Preflight (build review finding 2): lexically "sanitizer/../emmintrin.h"
++ * is src/emmintrin.h (empty), but the compiler opens src/sanitizer/ first,
++ * fails, and finds the path in its own include directory, which has a
++ * sanitizer/: the SSE2 intrinsics header, in the portable part. */
++#include "sanitizer/../emmintrin.h"
++int pqv_pf_decoy(int x);
++int pqv_pf_decoy(int x)
++{
++    __m128i v = _mm_set1_epi32(x);
++    return _mm_cvtsi128_si32(_mm_add_epi32(v, v));
++}

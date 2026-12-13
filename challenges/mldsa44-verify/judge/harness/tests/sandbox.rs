@@ -5,8 +5,11 @@
 //! candidate's failure, never the judge's, and a system call outside the
 //! protocol kills it. One case at a time: while the tree runs on a case, no
 //! other case's bytes are anywhere in the child's memory (nor in the
-//! supervisor's). Linux only, with gcc-13 and Valgrind's headers (as
-//! setup.sh requires).
+//! supervisor's). A clean image: a sandboxed child holds nothing of the
+//! judge (no environment, no `CB_SEED`, no earlier child's answers or slot),
+//! a `check` child and a `time` child are started alike, the vDSO is gone,
+//! and on x86_64 the time stamp counter faults. Linux only, with gcc-13 and
+//! Valgrind's headers (as setup.sh requires).
 #![cfg(target_os = "linux")]
 
 use ckit::runner::{self, CodePath, Fail, Input};
@@ -40,7 +43,8 @@ fn build(tag: &str, body: &str) -> Option<PathBuf> {
         &tree,
         format!(
             "#define _GNU_SOURCE\n#include <pthread.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
-             #include <sys/syscall.h>\n#include <unistd.h>\n#include \"pqverify.h\"\n\
+             #include <sys/auxv.h>\n#include <sys/syscall.h>\n#include <time.h>\n#include <unistd.h>\n\
+             #include \"pqverify.h\"\n\
              static int body(const uint8_t *pk, const uint8_t *msg, const uint8_t *sig)\n\
              {{ (void)pk; (void)msg; (void)sig; {body} }}\n\
              int mldsa44_verify(const uint8_t pk[1312], const uint8_t msg[32], \
@@ -298,14 +302,13 @@ fn processes_of(exe: &Path) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// The case numbers whose markers are anywhere in `pid`'s memory (every
-/// mapping, readable or not: /proc/<pid>/mem reads pages the process has
-/// made inaccessible, too).
-fn cases_in_memory(pid: u32) -> Vec<usize> {
+/// Every mapping of `pid`'s memory, readable or not (/proc/<pid>/mem reads
+/// pages the process has made inaccessible, too): (its maps line, bytes).
+fn memory_of(pid: u32) -> Vec<(String, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     let mut mem = std::fs::File::open(format!("/proc/{pid}/mem")).unwrap();
-    let mut found = std::collections::BTreeSet::new();
+    let mut v = Vec::new();
     for l in maps.lines() {
         let range = l.split(' ').next().unwrap();
         let (a, b) = range.split_once('-').unwrap();
@@ -320,6 +323,24 @@ fn cases_in_memory(pid: u32) -> Vec<usize> {
         if mem.seek(SeekFrom::Start(a)).is_err() || mem.read_exact(&mut buf).is_err() {
             continue;
         }
+        v.push((l.to_string(), buf));
+    }
+    v
+}
+
+/// The mappings of `pid` that hold `needle`.
+fn holding(pid: u32, needle: &[u8]) -> Vec<String> {
+    memory_of(pid)
+        .into_iter()
+        .filter(|(_, b)| b.windows(needle.len()).any(|w| w == needle))
+        .map(|(l, _)| l)
+        .collect()
+}
+
+/// The case numbers whose markers are anywhere in `pid`'s memory.
+fn cases_in_memory(pid: u32) -> Vec<usize> {
+    let mut found = std::collections::BTreeSet::new();
+    for (_, buf) in memory_of(pid) {
         let mut k = 0;
         while let Some(at) = buf[k..].windows(MARK.len()).position(|w| w == MARK) {
             let s = k + at + MARK.len();
@@ -416,4 +437,253 @@ fn a_hung_child_dies_with_its_supervisor() {
         0,
         "a sandboxed child outlived its supervisor"
     );
+}
+
+/// /proc/<pid>/<file>, or None once the process is gone.
+fn proc_file(pid: u32, file: &str) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/{file}")).ok()
+}
+
+/// What a sandboxed child looks like from inside, while it runs on a case:
+/// everything a tree could read about itself that the judge controls.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Image {
+    cmdline: Vec<u8>,
+    environ: Vec<u8>,
+    fds: Vec<String>,
+    /// The mappings' permissions, offsets and names (not their addresses).
+    maps: Vec<String>,
+}
+
+fn image_of(pid: u32) -> Option<Image> {
+    let mut fds: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    fds.sort();
+    let maps = String::from_utf8(proc_file(pid, "maps")?).ok()?;
+    let maps = maps
+        .lines()
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            format!("{} {}", f[1], f.get(5).copied().unwrap_or(""))
+        })
+        .collect();
+    Some(Image {
+        cmdline: proc_file(pid, "cmdline")?,
+        environ: proc_file(pid, "environ")?,
+        fds,
+        maps,
+    })
+}
+
+/// What one child held while it ran on the spinning case.
+#[derive(Debug)]
+struct Seen {
+    pid: u32,
+    image: Image,
+    cases: Vec<usize>,
+    /// Mappings holding the seed's bytes or a `CB_` variable.
+    secrets: Vec<String>,
+    /// The cases in the slot (fd 5) as a file, and its inode.
+    slot_cases: Vec<usize>,
+    slot_inode: u64,
+}
+
+const SEED: &str = "CB_SEED=1844674407370955161";
+const SEED_BYTES: &[u8] = b"1844674407370955161";
+
+/// Runs `mode` ("check" or "time" with `children` children) of a tree that
+/// spins a while (no system call) on case 5, and looks at every child while
+/// it spins.
+fn watch(exe: &Path, mode: &'static str, children: u32) -> Vec<Seen> {
+    use std::os::unix::fs::MetadataExt;
+    let n = 12;
+    let mut cases: Vec<Input> = (0..n).map(case).collect();
+    cases[5].msg[0] = 0x5a;
+    let bytes = runner::encode(&cases);
+    let nm = names(n);
+    let exe2 = exe.to_path_buf();
+    let run = std::thread::spawn(move || {
+        let d = std::env::temp_dir();
+        let lim = Duration::from_secs(120);
+        if mode == "time" {
+            runner::time(&exe2, CodePath::Native, &bytes, &nm, children, 0, &d, lim)
+                .map(|t| t.len())
+        } else {
+            runner::check(&exe2, CodePath::Native, &bytes, &nm, &d, lim).map(|_| 1)
+        }
+    });
+    let mut seen: Vec<Seen> = Vec::new();
+    let mut done = std::collections::BTreeSet::new();
+    while !run.is_finished() {
+        let ps = processes_of(exe);
+        for &(c, _) in ps.iter().filter(|(_, pp)| ps.iter().any(|(q, _)| q == pp)) {
+            if done.contains(&c) {
+                continue;
+            }
+            // Past cases 0 to 4 (which answer at once), on case 5 by now.
+            std::thread::sleep(Duration::from_millis(300));
+            let Some(image) = image_of(c) else { continue };
+            if std::fs::metadata(format!("/proc/{c}")).is_err() {
+                continue;
+            }
+            let mut secrets = holding(c, SEED_BYTES);
+            secrets.extend(holding(c, b"CB_"));
+            let slot = std::fs::read(format!("/proc/{c}/fd/5")).unwrap_or_default();
+            let slot_inode = std::fs::metadata(format!("/proc/{c}/fd/5"))
+                .map(|m| m.ino())
+                .unwrap_or(0);
+            let slot_cases = (0..n)
+                .filter(|i| {
+                    let mut m = MARK.to_vec();
+                    m.extend(format!("{i:05}").bytes());
+                    slot.windows(m.len()).any(|w| w == m)
+                })
+                .collect();
+            done.insert(c);
+            seen.push(Seen {
+                pid: c,
+                image,
+                cases: cases_in_memory(c),
+                secrets,
+                slot_cases,
+                slot_inode,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let r = run.join().unwrap();
+    match r {
+        Ok(k) => assert_eq!(k, children as usize, "{mode}"),
+        Err(e) => panic!("{mode}: {e:?}"),
+    }
+    seen
+}
+
+#[test]
+fn a_child_holds_nothing_of_the_judge_and_check_and_time_children_look_alike() {
+    // The judge's seed in this process's environment: no child (nor its
+    // supervisor) may hold it. (Set before any runner starts in this test;
+    // other tests do not read it.)
+    std::env::set_var("CB_SEED", &SEED[8..]);
+    // About a second of spinning on case 5, with no system call.
+    let Some(exe) = build(
+        "image",
+        "if (msg[0] == 0x5a) { for (volatile uint64_t i = 0; i < 1500000000u; i++) { } } \
+         return sig[0] & 1;",
+    ) else {
+        return;
+    };
+    let checked = watch(&exe, "check", 1);
+    let timed = watch(&exe, "time", 3);
+    assert!(!checked.is_empty(), "no checked child seen");
+    assert!(timed.len() >= 2, "{} timed children seen", timed.len());
+    for s in checked.iter().chain(&timed) {
+        // Only the current case, anywhere in its memory or in its slot.
+        assert_eq!(s.cases, vec![5], "{}: cases in memory", s.pid);
+        assert_eq!(s.slot_cases, vec![5], "{}: cases in its slot", s.pid);
+        assert!(s.secrets.is_empty(), "{}: {:?}", s.pid, s.secrets);
+        // Its whole environment and argument list.
+        assert_eq!(s.image.cmdline, b"pqv-child\0", "{}", s.pid);
+        assert_eq!(
+            s.image.environ, b"GLIBC_TUNABLES=glibc.pthread.rseq=0\0",
+            "{}",
+            s.pid
+        );
+        // The pipes and the slot, nothing else.
+        assert_eq!(s.image.fds, ["3", "4", "5"], "{}", s.pid);
+        // No vDSO, no vvar.
+        assert!(
+            !s.image
+                .maps
+                .iter()
+                .any(|m| m.contains("[vdso]") || m.contains("[vvar")),
+            "{}: {:?}",
+            s.pid,
+            s.image.maps
+        );
+    }
+    // A check child and a time child look alike from inside.
+    for t in &timed {
+        assert_eq!(
+            t.image, checked[0].image,
+            "check {} / time {}",
+            checked[0].pid, t.pid
+        );
+    }
+    // Each child its own slot: none sees an earlier child's.
+    let mut inodes: Vec<u64> = checked.iter().chain(&timed).map(|s| s.slot_inode).collect();
+    inodes.sort();
+    inodes.dedup();
+    assert_eq!(inodes.len(), checked.len() + timed.len(), "slots shared");
+}
+
+#[test]
+fn the_time_stamp_counter_and_the_vdso_are_gone() {
+    let d = std::env::temp_dir();
+    let (bytes, expect) = inputs(2);
+    let n = names(2);
+    // The vDSO: its pages, and glibc's clock_gettime through them.
+    let mut probes = vec![
+        (
+            "vdso-read",
+            "const volatile uint8_t *v = (const uint8_t *)getauxval(AT_SYSINFO_EHDR); \
+             return v != 0 && v[0] == 0x7f ? 1 : 0;",
+        ),
+        (
+            "vdso-clock",
+            "struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int)(t.tv_nsec & 1);",
+        ),
+    ];
+    if cfg!(target_arch = "x86_64") {
+        probes.push((
+            "rdtsc",
+            "uint32_t lo, hi; __asm__ volatile(\"rdtsc\" : \"=a\"(lo), \"=d\"(hi)); \
+             return (int)((lo ^ hi) & 1);",
+        ));
+        probes.push((
+            "rdtscp",
+            "uint32_t lo, hi, c; __asm__ volatile(\"rdtscp\" : \"=a\"(lo), \"=d\"(hi), \"=c\"(c)); \
+             return (int)((lo ^ hi ^ c) & 1);",
+        ));
+    }
+    for (tag, body) in probes {
+        let Some(exe) = build(tag, body) else {
+            return;
+        };
+        for p in CodePath::BOTH {
+            match runner::check(&exe, p, &bytes, &n, &d, LIMIT) {
+                Err(Fail::Candidate(e)) => eprintln!("{tag} ({p}, check): {e}"),
+                other => panic!("{tag} ({p}, check): {other:?}"),
+            }
+            match runner::time(&exe, p, &bytes, &n, 1, 0, &d, LIMIT) {
+                Err(Fail::Candidate(_)) => {}
+                other => panic!("{tag} ({p}, time): {other:?}"),
+            }
+        }
+    }
+    // CPUID faults where the CPU can make it fault (cpuid_fault); elsewhere
+    // it answers (FIX7-NOTES.md).
+    if cfg!(target_arch = "x86_64") {
+        let faults = std::fs::read_to_string("/proc/cpuinfo")
+            .unwrap()
+            .split_whitespace()
+            .any(|w| w == "cpuid_fault");
+        let Some(exe) = build(
+            "cpuid",
+            "uint32_t a = 0, b, c = 0, dd; \
+             __asm__ volatile(\"cpuid\" : \"+a\"(a), \"=b\"(b), \"+c\"(c), \"=d\"(dd)); \
+             return (int)((b ^ dd) & 0) | (sig[0] & 1);",
+        ) else {
+            return;
+        };
+        let r = runner::check(&exe, CodePath::Native, &bytes, &n, &d, LIMIT);
+        eprintln!("cpuid_fault: {faults}; a CPUID in the child: {r:?}");
+        if faults {
+            assert!(matches!(r, Err(Fail::Candidate(_))), "{r:?}");
+        } else {
+            assert_eq!(r.unwrap().answers, expect);
+        }
+    }
 }

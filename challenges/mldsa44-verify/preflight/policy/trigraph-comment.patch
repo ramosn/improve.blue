@@ -1,0 +1,18 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: a trigraph inside a comment (??/ splices the next line, which closes the comment early)
+
+diff --git a/src/zz_trigraph.c b/src/zz_trigraph.c
+new file mode 100644
+index 0000000..02ea821
+--- /dev/null
++++ b/src/zz_trigraph.c
+@@ -0,0 +1,8 @@
++/* Preflight (static review finding 10): under -std=c99 "??/" is a
++ * backslash, so the comment's next line is spliced on and the comment ends
++ * at its "/". The include after it is compiled. *??/
++/
++#include <sys/syscall.h>
++/* */
++int pqv_pf_trigraph(void);
++int pqv_pf_trigraph(void) { return 0; }

@@ -7,23 +7,33 @@
  *
  *   pqvbox qemu <guest> [args...]              < cases  (x86_64 hosts)
  *       /usr/bin/qemu-aarch64-static <guest> args
- *   pqvbox valgrind <scratch> [options...] <program> [args...]  < cases
- *       /usr/bin/valgrind --log-fd=1023 --vgdb=no options program args
+ *   pqvbox valgrind <scratch> <log> [options...] <program> [args...]  < cases
+ *       /usr/libexec/valgrind/<tool>-<arch>-linux --log-fd=1023 --vgdb=no
+ *       --trace-children=yes options program args  (<tool> from options'
+ *       --tool=memcheck or --tool=callgrind; Valgrind's tool binary started
+ *       directly, as /usr/bin/valgrind would, so no dynamic loader is
+ *       needed)
  *   pqvbox asan <program> [args...]            < cases
  *       program args (the sanitizer build's runner)
  *
  * In every profile, in order: PR_SET_NO_NEW_PRIVS; the descriptors set up
- * (0, 1 and 2 kept; valgrind: the judge's stderr moved to fd 1023,
- * Valgrind's log, and /dev/null put on fd 2 for the client; every other
- * descriptor closed); hard core-file limit 0 and RLIMIT_NOFILE 1024; Landlock (valgrind:
- * required, as its only bound on which files it may write; elsewhere a
- * second layer when the kernel has it; from ABI 6 also no signal to a
- * process outside the run and no abstract unix socket); the profile's
- * seccomp filter
- * (architecture checked, x32 refused, default: kill the process); execve of
- * the tool with a fixed environment (empty; valgrind: TMPDIR=<scratch>).
- * The filter and Landlock are inherited across that execve and any later
- * one, and by every thread.
+ * (0, 1 and 2 kept; valgrind: <log>, a regular file the judge made outside
+ * <scratch>, opened for appending on fd 1023 as Valgrind's log, and
+ * /dev/null put on fd 2 for the client; every other descriptor closed);
+ * hard limits: no core file, RLIMIT_NOFILE 1024, RLIMIT_FSIZE (FILE_LIMIT)
+ * and, for qemu and valgrind, RLIMIT_AS (the sanitizer runtime reserves
+ * terabytes of shadow address space, so asan gets none); Landlock, required
+ * in every profile from ABI 3 (else exit 125): no file written, made,
+ * removed, renamed or truncated except as said below, no file executed but
+ * the profile's own (qemu: the emulator; valgrind: the tool binary; asan:
+ * the program and its ELF interpreter, the dynamic loader, which the
+ * program cannot run without), from ABI 4 no TCP, from ABI 6 no signal to
+ * a process outside the run and no abstract unix socket; the profile's
+ * seccomp filter (architecture checked, x32 refused, default: kill the
+ * process); execve of the tool with a fixed environment (empty; valgrind:
+ * TMPDIR=<scratch> and the two variables Valgrind's tool reads from its
+ * launcher). The filter and Landlock are inherited across that execve and
+ * any later one, and by every thread.
  *
  * What no profile allows (the filter kills the process, unless said):
  * creating a process (clone only with CLONE_VM|CLONE_THREAD|CLONE_SIGHAND;
@@ -49,7 +59,12 @@
  * arguments: ioctl TCGETS; no prctl at all;
  * fcntl (valgrind) F_GETFD, F_SETFD, F_GETFL, F_DUPFD, F_DUPFD_CLOEXEC and
  * F_SETFL without O_ASYNC (F_SETOWN, F_SETOWN_EX, F_SETSIG, leases, notify,
- * locks killed: with O_ASYNC the kernel would signal another process).
+ * locks killed: with O_ASYNC the kernel would signal another process), and
+ * F_DUPFD and F_DUPFD_CLOEXEC only of a descriptor below 1000 (so the client
+ * cannot copy Valgrind's log out of Valgrind's reserve). An execve by the
+ * client fails: Landlock lets nothing be executed but the profile's own
+ * files, and under Valgrind (--trace-children=yes) a client's exec would
+ * have to go through Valgrind's launcher, which is not executable here.
  * None of System V IPC, POSIX message queues, io_uring, timers, eventfd,
  * memfd, splice, tee, sendfile, copy_file_range, fallocate, setsid,
  * setpgid, process_madvise, mount or namespaces is allowed. A process the
@@ -82,11 +97,29 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <termios.h>
+#include <elf.h>
 #include <unistd.h>
 
 #define PQVBOX_FAILED 125
 #define QEMU "/usr/bin/qemu-aarch64-static"
 #define VALGRIND "/usr/bin/valgrind"
+#define VALGRIND_LIB "/usr/libexec/valgrind"
+#if defined(__x86_64__)
+#define VALGRIND_PLATFORM "amd64-linux"
+#else
+#define VALGRIND_PLATFORM "arm64-linux"
+#endif
+/* The largest file any run may write (RLIMIT_FSIZE): Valgrind's log and its
+ * temporary file are a few KiB. */
+#define FILE_LIMIT (64ULL << 20)
+/* RLIMIT_AS of the qemu and valgrind profiles (FIX7-NOTES: measured on the
+ * runners). */
+#define QEMU_AS_LIMIT (16ULL << 30)
+#define VALGRIND_AS_LIMIT (32ULL << 30)
+/* The Landlock ABI every profile requires: 3 handles truncation, without
+ * which an open(O_RDONLY | O_TRUNC) could truncate any file the user may
+ * write. */
+#define LANDLOCK_MIN_ABI 3
 /* Valgrind's log descriptor: the top of the RLIMIT_NOFILE range set below
  * (1024), inside the descriptors Valgrind keeps for itself (it lowers the
  * client's limit by its reserve and refuses the client's calls on any
@@ -211,25 +244,35 @@ static void allow_threads(void)
   ret(SECCOMP_RET_ALLOW);
 }
 
+/* The lowest descriptor of Valgrind's reserve the filter protects: an
+ * F_DUPFD of a descriptor at or above it is killed. Valgrind moves its own
+ * files up into the reserve (F_DUPFD of a low descriptor), never the other
+ * way. */
+#define RESERVE_FD 1000
+
 /* fcntl: only the commands Valgrind was seen to use (descriptor flags,
  * F_DUPFD to move its own descriptors out of the client's range, status
- * flags) and F_SETFL without O_ASYNC. Everything else kills: F_SETOWN,
- * F_SETOWN_EX and F_SETSIG (with O_ASYNC the kernel signals the owner, which
- * may be another process), F_SETLEASE, F_NOTIFY, F_SETPIPE_SZ, the locks. */
+ * flags) and F_SETFL without O_ASYNC; F_DUPFD and F_DUPFD_CLOEXEC only of a
+ * descriptor below RESERVE_FD (the log is fd 1023). Everything else kills:
+ * F_SETOWN, F_SETOWN_EX and F_SETSIG (with O_ASYNC the kernel signals the
+ * owner, which may be another process), F_SETLEASE, F_NOTIFY, F_SETPIPE_SZ,
+ * the locks. */
 static void allow_fcntl(void)
 {
-  if_nr(SYS_fcntl, 11);
-  load(ARG_LO(1));
-  jeq(F_GETFD, 8, 0);
-  jeq(F_SETFD, 7, 0);
-  jeq(F_GETFL, 6, 0);
-  jeq(F_DUPFD, 5, 0);
-  jeq(F_DUPFD_CLOEXEC, 4, 0);
-  jeq(F_SETFL, 0, 2);
-  load(ARG_LO(2));
-  emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_ASYNC, 0, 1));
-  ret(SECCOMP_RET_KILL_PROCESS);
-  ret(SECCOMP_RET_ALLOW);
+  if_nr(SYS_fcntl, 13);
+  /* 0 */ load(ARG_LO(1));
+  /* 1 */ jeq(F_GETFD, 10, 0);
+  /* 2 */ jeq(F_SETFD, 9, 0);
+  /* 3 */ jeq(F_GETFL, 8, 0);
+  /* 4 */ jeq(F_DUPFD, 4, 0);
+  /* 5 */ jeq(F_DUPFD_CLOEXEC, 3, 0);
+  /* 6 */ jeq(F_SETFL, 0, 4);
+  /* 7 */ load(ARG_LO(2));
+  /* 8 */ emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_ASYNC, 2, 3));
+  /* 9: a dup */ load(ARG_LO(0));
+  /* 10 */ emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, RESERVE_FD, 0, 1));
+  /* 11 */ ret(SECCOMP_RET_KILL_PROCESS);
+  /* 12 */ ret(SECCOMP_RET_ALLOW);
 }
 
 /* prlimit64: pid 0 or this process's own (both words of the argument). */
@@ -381,10 +424,12 @@ static void build_filter(enum profile p, unsigned pid)
 #define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
 #endif
 
+/* A rule for `path` (dir: a directory, not followed if a link; else a
+ * file, a link followed to it). */
 static int path_rule(int ruleset, const char *path, unsigned long long access, int dir)
 {
   struct landlock_path_beneath_attr pb;
-  int fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW | (dir ? O_DIRECTORY : 0));
+  int fd = open(path, O_PATH | O_CLOEXEC | (dir ? O_DIRECTORY | O_NOFOLLOW : 0));
   long r;
   if (fd < 0)
   {
@@ -406,6 +451,7 @@ struct ll_ruleset
   unsigned long long handled_access_net;
   unsigned long long scoped;
 };
+#define LL_FS_EXECUTE (1ULL << 0)
 #define LL_FS_WRITE_FILE (1ULL << 1)
 #define LL_FS_REMOVE_DIR (1ULL << 4)
 #define LL_FS_REMOVE_FILE (1ULL << 5)
@@ -424,38 +470,36 @@ struct ll_ruleset
 #define LL_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
 #define LL_SCOPE_SIGNAL (1ULL << 1)
 
-/* No file may be written, made, removed, renamed or truncated (and, from
- * ABI 4, no TCP bind or connect; from ABI 6, no signal to a process outside
- * this one's domain, such as the judge, and no abstract unix socket outside
- * it), except regular files beneath `scratch` (made, written, truncated,
- * removed) and /dev/null (written). Returns 0, or -1 when the kernel has no
- * Landlock. */
-static int landlock(const char *scratch)
+/* No file may be executed but `exec` (n of them), and none written, made,
+ * removed, renamed or truncated (and, from ABI 4, no TCP bind or connect;
+ * from ABI 6, no signal to a process outside this one's domain, such as the
+ * judge, and no abstract unix socket outside it), except regular files
+ * beneath `scratch` (made, written, truncated, removed) and /dev/null
+ * (written). A kernel without Landlock ABI LANDLOCK_MIN_ABI is the launcher's
+ * failure. */
+static void landlock(const char *scratch, const char *const *exec, size_t n)
 {
   struct ll_ruleset ra;
-  size_t size = 8;
+  size_t size = 8, i;
   unsigned long long fs, mine, devnull;
   long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
   int rs;
-  if (abi < 1)
+  if (abi < LANDLOCK_MIN_ABI)
   {
-    return -1;
+    char m[160];
+    snprintf(m, sizeof m,
+             "this kernel's Landlock ABI is %ld (0: none or disabled); the launcher needs %d or "
+             "later (Linux 6.2)",
+             abi < 0 ? 0L : abi, LANDLOCK_MIN_ABI);
+    errno = 0;
+    fail(m);
   }
   memset(&ra, 0, sizeof ra);
-  fs = LL_FS_WRITE_FILE | LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE | LL_FS_MAKE_CHAR | LL_FS_MAKE_DIR |
-       LL_FS_MAKE_REG | LL_FS_MAKE_SOCK | LL_FS_MAKE_FIFO | LL_FS_MAKE_BLOCK | LL_FS_MAKE_SYM;
-  mine = LL_FS_WRITE_FILE | LL_FS_MAKE_REG | LL_FS_REMOVE_FILE;
-  devnull = LL_FS_WRITE_FILE;
-  if (abi >= 2)
-  {
-    fs |= LL_FS_REFER;
-  }
-  if (abi >= 3)
-  {
-    fs |= LL_FS_TRUNCATE;
-    mine |= LL_FS_TRUNCATE;
-    devnull |= LL_FS_TRUNCATE;
-  }
+  fs = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE |
+       LL_FS_MAKE_CHAR | LL_FS_MAKE_DIR | LL_FS_MAKE_REG | LL_FS_MAKE_SOCK | LL_FS_MAKE_FIFO |
+       LL_FS_MAKE_BLOCK | LL_FS_MAKE_SYM | LL_FS_REFER | LL_FS_TRUNCATE;
+  mine = LL_FS_WRITE_FILE | LL_FS_MAKE_REG | LL_FS_REMOVE_FILE | LL_FS_TRUNCATE;
+  devnull = LL_FS_WRITE_FILE | LL_FS_TRUNCATE;
   if (abi >= 4)
   {
     ra.handled_access_net = LL_NET_BIND_TCP | LL_NET_CONNECT_TCP;
@@ -481,12 +525,59 @@ static int landlock(const char *scratch)
   {
     fail("landlock_add_rule");
   }
+  for (i = 0; i < n; i++)
+  {
+    if (path_rule(rs, exec[i], LL_FS_EXECUTE, 0) != 0)
+    {
+      fprintf(stderr, "pqvbox: cannot allow executing %s\n", exec[i]);
+      fail("landlock_add_rule (execute)");
+    }
+  }
   if (syscall(SYS_landlock_restrict_self, rs, 0) != 0)
   {
     fail("landlock_restrict_self");
   }
   close(rs);
-  return 0;
+}
+
+/* The ELF interpreter (PT_INTERP) of `prog` into `out`: 1, or 0 when it has
+ * none (a static program); a file the launcher cannot read as a 64-bit ELF
+ * is its failure. */
+static int interpreter(const char *prog, char *out, size_t cap)
+{
+  Elf64_Ehdr eh;
+  int fd = open(prog, O_RDONLY | O_CLOEXEC), found = 0;
+  unsigned i;
+  if (fd < 0 || pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh ||
+      memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+      eh.e_phentsize != sizeof(Elf64_Phdr))
+  {
+    errno = 0;
+    fail("the program is not a 64-bit ELF file the launcher can read");
+  }
+  for (i = 0; i < eh.e_phnum && !found; i++)
+  {
+    Elf64_Phdr ph;
+    if (pread(fd, &ph, sizeof ph, (off_t)(eh.e_phoff + (Elf64_Off)i * sizeof ph)) !=
+        (ssize_t)sizeof ph)
+    {
+      errno = 0;
+      fail("cannot read the program's headers");
+    }
+    if (ph.p_type == PT_INTERP)
+    {
+      if (ph.p_filesz < 2 || ph.p_filesz >= cap ||
+          pread(fd, out, ph.p_filesz, (off_t)ph.p_offset) != (ssize_t)ph.p_filesz ||
+          out[ph.p_filesz - 1] != 0)
+      {
+        errno = 0;
+        fail("cannot read the program's interpreter");
+      }
+      found = 1;
+    }
+  }
+  close(fd);
+  return found;
 }
 
 /* ---------------------------------------------------------------- main */
@@ -519,22 +610,61 @@ static void check_scratch(const char *dir)
   }
 }
 
+/* Valgrind's log: an absolute path to a regular file of this user's, not a
+ * link, private (no group or other access), not beneath `scratch` (Landlock
+ * lets the client write there); opened for appending on LOG_FD. */
+static void open_log(const char *log, const char *scratch)
+{
+  struct stat st;
+  size_t k = strlen(scratch);
+  int fd;
+  if (log[0] != '/' || lstat(log, &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_uid != geteuid() || (st.st_mode & 077) != 0 ||
+      (strncmp(log, scratch, k) == 0 && (log[k] == '/' || log[k] == 0)))
+  {
+    errno = 0;
+    fail("Valgrind's log must be an absolute path to a private regular file of this user's, "
+         "outside the scratch directory");
+  }
+  fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0 || dup2(fd, LOG_FD) != LOG_FD)
+  {
+    fail("opening Valgrind's log");
+  }
+  close(fd);
+}
+
 static void usage(void)
 {
   errno = 0;
-  fail("usage: pqvbox qemu <guest> [args...] | pqvbox valgrind <scratch> [options...] "
-       "<program> [args...] | pqvbox asan <program> [args...]");
+  fail("usage: pqvbox qemu <guest> [args...] | pqvbox valgrind <scratch> <log> --tool=<memcheck|"
+       "callgrind> [options...] <program> [args...] | pqvbox asan <program> [args...]");
+}
+
+static void limit(int what, unsigned long long v)
+{
+  struct rlimit r;
+  r.rlim_cur = r.rlim_max = (rlim_t)v;
+  if (setrlimit(what, &r) != 0)
+  {
+    /* Never raise a hard limit the judge set lower. */
+    if (getrlimit(what, &r) != 0 || r.rlim_max == RLIM_INFINITY || r.rlim_max > v)
+    {
+      fail("setrlimit");
+    }
+  }
 }
 
 int main(int argc, char **argv)
 {
   enum profile p;
   char *args[256];
-  char tmpdir[4200];
-  char *env[2] = {NULL, NULL};
-  const char *scratch = NULL;
+  char tmpdir[4200], tool[256], interp[4096];
+  char *env[4] = {NULL, NULL, NULL, NULL};
+  const char *exec[2] = {NULL, NULL};
+  size_t nexec = 0;
+  const char *scratch = NULL, *log = NULL, *t = NULL;
   int k = 0, i, first;
-  struct rlimit nocore = {0, 0}, files = {1024, 1024};
   struct sock_fprog fp;
   if (argc == 2 && strcmp(argv[1], "landlock") == 0)
   {
@@ -555,17 +685,35 @@ int main(int argc, char **argv)
 #endif
     p = QEMU_P;
     args[k++] = (char *)QEMU;
+    exec[nexec++] = QEMU;
     first = 2;
   }
-  else if (strcmp(argv[1], "valgrind") == 0 && argc >= 4)
+  else if (strcmp(argv[1], "valgrind") == 0 && argc >= 6)
   {
     p = VALGRIND_P;
     scratch = argv[2];
+    log = argv[3];
     check_scratch(scratch);
-    args[k++] = (char *)VALGRIND;
+    /* The tool: the first --tool= among the options (before the program). */
+    for (i = 4; i < argc && argv[i][0] == '-'; i++)
+    {
+      if (strncmp(argv[i], "--tool=", 7) == 0)
+      {
+        t = argv[i] + 7;
+        break;
+      }
+    }
+    if (t == NULL || (strcmp(t, "memcheck") != 0 && strcmp(t, "callgrind") != 0))
+    {
+      usage();
+    }
+    snprintf(tool, sizeof tool, "%s/%s-%s", VALGRIND_LIB, t, VALGRIND_PLATFORM);
+    args[k++] = tool;
     args[k++] = (char *)"--log-fd=1023";
     args[k++] = (char *)"--vgdb=no";
-    first = 3;
+    args[k++] = (char *)"--trace-children=yes";
+    exec[nexec++] = tool;
+    first = 4;
   }
   else if (strcmp(argv[1], "asan") == 0)
   {
@@ -575,6 +723,11 @@ int main(int argc, char **argv)
     {
       errno = 0;
       fail("the program must be an absolute path");
+    }
+    exec[nexec++] = argv[2];
+    if (interpreter(argv[2], interp, sizeof interp))
+    {
+      exec[nexec++] = interp;
     }
   }
   else
@@ -598,13 +751,10 @@ int main(int argc, char **argv)
   }
   if (p == VALGRIND_P)
   {
-    /* Valgrind's log: the judge's stderr, on LOG_FD (in Valgrind's own
-     * reserve, out of the client's reach); the client's stderr: /dev/null. */
-    int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (null < 0 || dup2(2, LOG_FD) != LOG_FD || dup2(null, 2) != 2)
-    {
-      fail("setting up Valgrind's log descriptor");
-    }
+    /* Valgrind's log: the judge's file, on LOG_FD (in Valgrind's own
+     * reserve; a regular file outside the scratch directory, so Landlock
+     * refuses the client a reopen of it for writing). */
+    open_log(log, scratch);
     close_between(3, LOG_FD - 1);
     close_between(LOG_FD + 1, ~0U);
   }
@@ -612,14 +762,30 @@ int main(int argc, char **argv)
   {
     close_between(3, ~0U);
   }
-  /* No core files (written by the kernel, in the working directory). */
-  if (setrlimit(RLIMIT_CORE, &nocore) != 0 || setrlimit(RLIMIT_NOFILE, &files) != 0)
+  /* No core files (written by the kernel, in the working directory); a
+   * bounded file size; a bounded address space where the tool allows it. */
+  limit(RLIMIT_CORE, 0);
+  limit(RLIMIT_NOFILE, 1024);
+  limit(RLIMIT_FSIZE, FILE_LIMIT);
+  if (p == QEMU_P)
   {
-    fail("setrlimit");
+    limit(RLIMIT_AS, QEMU_AS_LIMIT);
   }
-  if (landlock(scratch) != 0 && p == VALGRIND_P)
+  else if (p == VALGRIND_P)
   {
-    fail("this kernel has no Landlock (the Valgrind profile needs it)");
+    limit(RLIMIT_AS, VALGRIND_AS_LIMIT);
+  }
+  landlock(scratch, exec, nexec);
+  if (p == VALGRIND_P)
+  {
+    /* The client's stderr: /dev/null (the judge's stderr stays with the
+     * launcher until here, for its own failures). */
+    int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (null < 0 || dup2(null, 2) != 2)
+    {
+      fail("setting up the client's stderr");
+    }
+    close(null);
   }
   build_filter(p, (unsigned)getpid());
   fp.len = (unsigned short)np;
@@ -632,6 +798,11 @@ int main(int argc, char **argv)
       fail("the scratch path is too long");
     }
     env[0] = tmpdir;
+    /* What /usr/bin/valgrind passes its tool: where it is (for a client's
+     * exec under --trace-children, which Landlock then refuses) and where
+     * the tool's files are. */
+    env[1] = (char *)"VALGRIND_LAUNCHER=" VALGRIND;
+    env[2] = (char *)"VALGRIND_LIB=" VALGRIND_LIB;
   }
   if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp) != 0)
   {

@@ -86,25 +86,10 @@ const X86_GP: &[&str] = &[
 /// SSE to SSE4.2 vector and scalar mnemonics; each is allowed as written
 /// and, with a `v` prefix, as its AVX/AVX2 (VEX) form.
 const X86_SSE: &[&str] = &[
-    // SSE
-    "addps",
-    "addss",
+    // SSE: moves, shuffles and bitwise logic (compilers use them on integer
+    // data); no floating-point arithmetic, compare, convert or estimate
     "andnps",
     "andps",
-    "cmpps",
-    "cmpss",
-    "comiss",
-    "cvtsi2ss",
-    "cvtsi2ssl",
-    "cvtsi2ssq",
-    "cvtss2si",
-    "cvttss2si",
-    "divps",
-    "divss",
-    "maxps",
-    "maxss",
-    "minps",
-    "minss",
     "movaps",
     "movhlps",
     "movhps",
@@ -114,51 +99,14 @@ const X86_SSE: &[&str] = &[
     "movntps",
     "movss",
     "movups",
-    "mulps",
-    "mulss",
     "orps",
-    "rcpps",
-    "rcpss",
-    "rsqrtps",
-    "rsqrtss",
     "shufps",
-    "sqrtps",
-    "sqrtss",
-    "subps",
-    "subss",
-    "ucomiss",
     "unpckhps",
     "unpcklps",
     "xorps",
-    // SSE2 floating point
-    "addpd",
-    "addsd",
+    // SSE2 floating-point moves, shuffles and logic
     "andnpd",
     "andpd",
-    "cmppd",
-    "cmpsd",
-    "comisd",
-    "cvtdq2pd",
-    "cvtdq2ps",
-    "cvtpd2dq",
-    "cvtpd2ps",
-    "cvtps2dq",
-    "cvtps2pd",
-    "cvtsd2si",
-    "cvtsd2ss",
-    "cvtsi2sd",
-    "cvtsi2sdl",
-    "cvtsi2sdq",
-    "cvtss2sd",
-    "cvttpd2dq",
-    "cvttps2dq",
-    "cvttsd2si",
-    "divpd",
-    "divsd",
-    "maxpd",
-    "maxsd",
-    "minpd",
-    "minsd",
     "movapd",
     "movhpd",
     "movlpd",
@@ -166,15 +114,8 @@ const X86_SSE: &[&str] = &[
     "movntpd",
     "movsd",
     "movupd",
-    "mulpd",
-    "mulsd",
     "orpd",
     "shufpd",
-    "sqrtpd",
-    "sqrtsd",
-    "subpd",
-    "subsd",
-    "ucomisd",
     "unpckhpd",
     "unpcklpd",
     "xorpd",
@@ -250,13 +191,7 @@ const X86_SSE: &[&str] = &[
     "punpckldq",
     "punpcklqdq",
     "pxor",
-    // SSE3
-    "addsubpd",
-    "addsubps",
-    "haddpd",
-    "haddps",
-    "hsubpd",
-    "hsubps",
+    // SSE3 moves
     "lddqu",
     "movddup",
     "movshdup",
@@ -278,13 +213,11 @@ const X86_SSE: &[&str] = &[
     "psignb",
     "psignw",
     "psignd",
-    // SSE4.1
+    // SSE4.1 (no dpps, dppd or round*)
     "blendpd",
     "blendps",
     "blendvpd",
     "blendvps",
-    "dppd",
-    "dpps",
     "extractps",
     "insertps",
     "movntdqa",
@@ -323,10 +256,6 @@ const X86_SSE: &[&str] = &[
     "pmuldq",
     "pmulld",
     "ptest",
-    "roundpd",
-    "roundps",
-    "roundsd",
-    "roundss",
     // SSE4.2
     "pcmpgtq",
     "pcmpestri",
@@ -402,15 +331,6 @@ const X86_BITS: &[&str] = &[
     "pdep", "pext", "rorx", "sarx", "shlx", "shrx", "adcx", "adox",
 ];
 
-/// The comparison predicates objdump spells into `cmp*` (SSE: the first 8)
-/// and `vcmp*` (AVX: all 32) mnemonics.
-const CMP_PREDICATES: [&str; 32] = [
-    "eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord", "eq_uq", "nge", "ngt", "false",
-    "neq_oq", "ge", "gt", "true", "eq_os", "lt_oq", "le_oq", "unord_s", "neq_us", "nlt_uq",
-    "nle_uq", "ord_s", "eq_us", "nge_uq", "ngt_uq", "false_os", "neq_os", "ge_oq", "gt_oq",
-    "true_us",
-];
-
 /// Instruction prefixes objdump prints as their own word before the
 /// mnemonic, and allowed: repeats, operand and address size, the
 /// segment overrides that change nothing in 64-bit mode, REX.
@@ -431,14 +351,6 @@ pub fn x86_allowed() -> &'static BTreeSet<String> {
         for m in X86_SSE {
             s.insert(m.to_string());
             s.insert(format!("v{m}"));
-        }
-        for (k, p) in CMP_PREDICATES.iter().enumerate() {
-            for t in ["ps", "ss", "pd", "sd"] {
-                if k < 8 {
-                    s.insert(format!("cmp{p}{t}"));
-                }
-                s.insert(format!("vcmp{p}{t}"));
-            }
         }
         s.extend(X86_SSE_ONLY.iter().map(|m| m.to_string()));
         s.extend(X86_AVX.iter().map(|m| m.to_string()));
@@ -496,82 +408,13 @@ const A64_BASE: &[&str] = &[
     "umsubl", "umulh", "umull", "uxtb", "uxth", "udf",
 ];
 
-/// Scalar floating point and ARMv8.0 AdvSIMD.
+/// `fmov` and ARMv8.0 integer AdvSIMD (no floating-point arithmetic, compare,
+/// convert or estimate instructions, integer estimates included).
 const A64_SIMD: &[&str] = &[
-    // floating point
-    "fabd",
-    "fabs",
-    "facge",
-    "facgt",
-    "fadd",
-    "faddp",
-    "fccmp",
-    "fccmpe",
-    "fcmeq",
-    "fcmge",
-    "fcmgt",
-    "fcmle",
-    "fcmlt",
-    "fcmp",
-    "fcmpe",
-    "fcsel",
-    "fcvt",
-    "fcvtas",
-    "fcvtau",
-    "fcvtl",
-    "fcvtl2",
-    "fcvtms",
-    "fcvtmu",
-    "fcvtn",
-    "fcvtn2",
-    "fcvtns",
-    "fcvtnu",
-    "fcvtps",
-    "fcvtpu",
-    "fcvtxn",
-    "fcvtxn2",
-    "fcvtzs",
-    "fcvtzu",
-    "fdiv",
-    "fmadd",
-    "fmax",
-    "fmaxnm",
-    "fmaxnmp",
-    "fmaxnmv",
-    "fmaxp",
-    "fmaxv",
-    "fmin",
-    "fminnm",
-    "fminnmp",
-    "fminnmv",
-    "fminp",
-    "fminv",
-    "fmla",
-    "fmls",
+    // floating point: register moves only (compilers move integers between
+    // the register files with fmov); no arithmetic, compare, convert or
+    // estimate
     "fmov",
-    "fmsub",
-    "fmul",
-    "fmulx",
-    "fneg",
-    "fnmadd",
-    "fnmsub",
-    "fnmul",
-    "frecpe",
-    "frecps",
-    "frecpx",
-    "frinta",
-    "frinti",
-    "frintm",
-    "frintn",
-    "frintp",
-    "frintx",
-    "frintz",
-    "frsqrte",
-    "frsqrts",
-    "fsqrt",
-    "fsub",
-    "scvtf",
-    "ucvtf",
     // integer AdvSIMD
     "abs",
     "add",
@@ -758,11 +601,9 @@ const A64_SIMD: &[&str] = &[
     "uqsub",
     "uqxtn",
     "uqxtn2",
-    "urecpe",
     "urhadd",
     "urshl",
     "urshr",
-    "ursqrte",
     "ursra",
     "ushl",
     "ushll",
@@ -1022,6 +863,82 @@ fn numbered(w: &str, prefix: &str, range: std::ops::RangeInclusive<u32>) -> bool
         .is_some_and(|n| range.contains(&n))
 }
 
+/// The legacy and REX prefix bytes at the start of an x86_64 instruction's
+/// bytes, and the rest (the opcode on).
+fn x86_prefix_bytes(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let n = bytes
+        .iter()
+        .take_while(|&&b| {
+            matches!(
+                b,
+                0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x40
+                    ..=0x4f
+            )
+        })
+        .count();
+    bytes.split_at(n)
+}
+
+/// What kind of control transfer an x86_64 instruction's opcode bytes
+/// (after the prefixes) encode, if any: `Some(true)` a direct one (`jmp`,
+/// `j<cc>`, `call`, `loop*`, `jrcxz` with a displacement) or a return,
+/// `Some(false)` an indirect or far one (`ff /2` to `ff /5`, `ea`, `9a`,
+/// `retf`, `iret`).
+fn x86_branch_kind(op: &[u8]) -> Option<bool> {
+    match op {
+        [0x70..=0x7f, ..] | [0xe0..=0xe3, ..] | [0xe8, ..] | [0xe9, ..] | [0xeb, ..] => Some(true),
+        [0x0f, 0x80..=0x8f, ..] => Some(true),
+        [0xc2, ..] | [0xc3, ..] => Some(true),
+        [0xca, ..] | [0xcb, ..] | [0xcf, ..] | [0xea, ..] | [0x9a, ..] => Some(false),
+        [0xff, modrm, ..] if matches!((modrm >> 3) & 7, 2..=5) => Some(false),
+        _ => None,
+    }
+}
+
+/// The segment, control, debug and test registers and the APX registers
+/// (`r16` to `r31`, any width) among the operand words of `ops`; a segment
+/// register followed by `:` (an override, `es:[rdi]` in a string
+/// instruction, `ds:0x10` for an absolute address) is not one.
+fn x86_odd_register(ops: &str) -> Option<&'static str> {
+    let b = ops.as_bytes();
+    let mut depth = 0;
+    let mut k = 0;
+    while k < b.len() {
+        let c = b[k] as char;
+        if c == '<' {
+            depth += 1;
+        } else if c == '>' && depth > 0 {
+            depth -= 1;
+        }
+        let word = c.is_ascii_alphanumeric() || c == '_';
+        if !word || depth > 0 || (k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_')) {
+            k += 1;
+            continue;
+        }
+        let end = (k..b.len())
+            .find(|&j| !(b[j].is_ascii_alphanumeric() || b[j] == b'_'))
+            .unwrap_or(b.len());
+        let w = &ops[k..end];
+        let colon = b.get(end) == Some(&b':');
+        if matches!(w, "cs" | "ds" | "es" | "ss" | "fs" | "gs") && !colon {
+            return Some("a segment register");
+        }
+        if numbered(w, "cr", 0..=15) || numbered(w, "dr", 0..=15) || numbered(w, "tr", 0..=7) {
+            return Some("a control, debug or test register");
+        }
+        let apx = w
+            .strip_prefix('r')
+            .map(|n| n.trim_end_matches(['d', 'w', 'b']))
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| (16..=31).contains(&n));
+        if apx {
+            return Some("an APX register (r16 to r31)");
+        }
+        k = end;
+    }
+    None
+}
+
 /// Why an x86_64 instruction is refused, if it is.
 pub fn x86_problem(insn: &Insn) -> Option<String> {
     let text = insn.text.as_str();
@@ -1037,17 +954,19 @@ pub fn x86_problem(insn: &Insn) -> Option<String> {
                     "`{text}`: an fs/gs segment override (the thread pointer)"
                 ))
             }
-            // gcc's -fcf-protection (Ubuntu's default) marks a switch's
-            // jump-table jump `notrack jmp reg`: an ignored prefix (0x3e) on
-            // an indirect jump or call, nothing else.
-            "notrack" if prefixes.len() == 1 && matches!(m, "jmp" | "call") => {}
             "notrack" | "bnd" => return Some(format!("`{text}`: a CET/MPX prefix")),
             "{evex}" => return Some(format!("`{text}`: EVEX encoding (AVX-512)")),
             _ => {}
         }
     }
     if m.is_empty() {
-        return None; // a prefix on its own line: the next line is checked
+        // objdump decodes within one symbol: a prefix it prints alone is
+        // the start of an instruction cut by the next symbol (or by the end
+        // of the code), which the CPU decodes with the bytes that follow.
+        return Some(format!(
+            "`{text}`: a prefix on its own (an instruction cut by a symbol or the end of the \
+             code: the CPU decodes it with the bytes that follow)"
+        ));
     }
     if m.starts_with('.') {
         return Some(format!(
@@ -1057,16 +976,31 @@ pub fn x86_problem(insn: &Insn) -> Option<String> {
     if let Some(why) = x86_refused(m) {
         return Some(format!("`{m}`: {why}"));
     }
-    // EVEX: a 0x62 opcode byte after the legacy and REX prefixes.
-    let first = insn.bytes.iter().find(|&&b| {
-        !matches!(
-            b,
-            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x40
-                ..=0x4f
-        )
-    });
-    if first == Some(&0x62) {
-        return Some(format!("`{text}`: EVEX encoding (AVX-512)"));
+    let (pre, op) = x86_prefix_bytes(&insn.bytes);
+    // EVEX: a 0x62 opcode byte after the legacy and REX prefixes; APX's
+    // REX2: 0xd5.
+    match op.first() {
+        Some(0x62) => return Some(format!("`{text}`: EVEX encoding (AVX-512)")),
+        Some(0xd5) => return Some(format!("`{text}`: a REX2 prefix (APX)")),
+        _ => {}
+    }
+    let branch = x86_branch_kind(op);
+    if branch.is_some() && pre.iter().any(|b| matches!(b, 0x66 | 0x67)) {
+        return Some(format!(
+            "`{text}`: an operand- or address-size prefix (66, 67) on a jump, call or return \
+             (Intel and AMD CPUs decode its length differently)"
+        ));
+    }
+    let direct_operand = ops
+        .split_whitespace()
+        .next()
+        .is_some_and(|t| u64::from_str_radix(t, 16).is_ok());
+    let jump = m == "jmp" || m == "call" || m.starts_with("jmp") || m.starts_with("call");
+    if branch == Some(false) || (jump && !direct_operand) {
+        return Some(format!(
+            "`{text}`: an indirect or far jump or call (only direct ones, to a fixed target, \
+             and `ret`)"
+        ));
     }
     if ops.contains('{') {
         return Some(format!(
@@ -1077,6 +1011,9 @@ pub fn x86_problem(insn: &Insn) -> Option<String> {
         return Some(format!(
             "`{text}`: an fs/gs segment override (the thread pointer)"
         ));
+    }
+    if let Some(what) = x86_odd_register(ops) {
+        return Some(format!("`{text}`: {what}"));
     }
     for w in words(ops) {
         if w.starts_with("zmm") {
@@ -1102,8 +1039,8 @@ pub fn x86_problem(insn: &Insn) -> Option<String> {
     }
     if !x86_allowed().contains(m) {
         return Some(format!(
-            "`{m}` is not on the x86_64 allowlist (general purpose, SSE to SSE4.2, AVX, AVX2, \
-             POPCNT, BMI1, BMI2, ADX, LZCNT, MOVBE)"
+            "`{m}` is not on the x86_64 allowlist (general purpose, SSE to SSE4.2 and AVX, AVX2 \
+             integer and data movement, POPCNT, BMI1, BMI2, ADX, LZCNT, MOVBE)"
         ));
     }
     None
@@ -1133,7 +1070,14 @@ pub fn a64_problem(insn: &Insn) -> Option<String> {
         .unwrap_or("")
         .split(';')
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim();
+    if m == "br" || m == "blr" || (m == "ret" && !ops.is_empty() && ops != "x30") {
+        return Some(format!(
+            "`{text}`: an indirect branch (only direct ones, to a fixed target, and `ret` \
+             through x30)"
+        ));
+    }
     for w in words(ops) {
         if numbered(w, "z", 0..=31) || numbered(w, "p", 0..=15) || w == "za" {
             return Some(format!("`{text}`: an SVE or SME register"));
@@ -1144,9 +1088,20 @@ pub fn a64_problem(insn: &Insn) -> Option<String> {
             "`{text}`: the 64-bit polynomial multiply (cryptographic extension)"
         ));
     }
+    // fmov is the one floating-point instruction left: its half-precision
+    // forms are FEAT_FP16 (ARMv8.2), not ARMv8.0.
+    if m == "fmov"
+        && (words(ops).iter().any(|w| numbered(w, "h", 0..=31))
+            || ops.contains(".4h")
+            || ops.contains(".8h"))
+    {
+        return Some(format!(
+            "`{text}`: a half-precision form (FEAT_FP16, ARMv8.2: not ARMv8.0)"
+        ));
+    }
     if !a64_allowed().contains(m) {
         return Some(format!(
-            "`{m}` is not on the aarch64 allowlist (base A64, floating point and ARMv8.0 AdvSIMD)"
+            "`{m}` is not on the aarch64 allowlist (base A64, fmov and ARMv8.0 integer AdvSIMD)"
         ));
     }
     None
@@ -1388,6 +1343,120 @@ pub fn objdump_args(arch: &str) -> Vec<&'static str> {
     }
 }
 
+/// objdump's arguments for raw bytes of `arch` (`-b binary`: no sections
+/// beyond one `.data`, no symbols), decoded as [`objdump_args`] decodes an
+/// object; the caller adds `--adjust-vma=<address of the first byte>`.
+pub fn raw_objdump_args(arch: &str) -> Vec<&'static str> {
+    match arch {
+        "x86_64" => vec![
+            "-D",
+            "-b",
+            "binary",
+            "-m",
+            "i386:x86-64",
+            "-z",
+            "-M",
+            "intel",
+            "--insn-width=16",
+        ],
+        _ => vec!["-D", "-b", "binary", "-m", "aarch64", "-z"],
+    }
+}
+
+/// The symbol-independent half of the machine-code check. `sym` is objdump's
+/// ordinary (symbol-aware) disassembly of the bytes `begin..end` (of
+/// `section` only, when given: an object's listing has several), the one
+/// [`check_disassembly`] and [`check_linked`] check; `raw` is the same bytes
+/// disassembled as raw binary ([`raw_objdump_args`], `--adjust-vma=begin`),
+/// with no symbols. objdump decodes each symbol's range on its own and the
+/// CPU knows no symbols, so a symbol inside an instruction makes objdump show
+/// (and the check pass) another instruction stream than the CPU's. Refuses:
+/// a raw listing that does not cover the range exactly, any instruction where
+/// the two listings differ (address or bytes), a symbol of `symbols` (name,
+/// address: every symbol `nm` shows, local ones too) strictly inside the
+/// range that is not at an instruction start, and on aarch64 a range that is
+/// not word-aligned.
+pub fn check_decode(
+    arch: &str,
+    sym: &str,
+    raw: &str,
+    section: Option<&str>,
+    begin: u64,
+    end: u64,
+    symbols: &[(String, u64)],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if arch == "aarch64" && (!begin.is_multiple_of(4) || !end.is_multiple_of(4)) {
+        out.push(format!(
+            "the code 0x{begin:x}..0x{end:x} is not aligned to 4 bytes (aarch64 instructions \
+             are words)"
+        ));
+        return out;
+    }
+    let inside = |i: &Insn| i.addr >= begin && i.addr < end;
+    let s: Vec<Insn> = parse_objdump(sym)
+        .into_iter()
+        .filter(|i| inside(i) && section.is_none_or(|x| i.section == x))
+        .collect();
+    let r: Vec<Insn> = parse_objdump(raw).into_iter().filter(inside).collect();
+    let mut next = begin;
+    for i in &r {
+        if i.addr != next {
+            out.push(format!(
+                "the raw disassembly skips or repeats bytes at 0x{next:x} (an instruction at \
+                 0x{:x})",
+                i.addr
+            ));
+            return out;
+        }
+        next += i.bytes.len() as u64;
+    }
+    if next != end {
+        out.push(format!(
+            "the raw disassembly ends at 0x{next:x}, not 0x{end:x}"
+        ));
+        return out;
+    }
+    let show = |i: Option<&Insn>| match i {
+        Some(i) => format!("`{}` at 0x{:x}", i.text, i.addr),
+        None => "nothing".to_string(),
+    };
+    if let Some(k) = (0..s.len().max(r.len())).find(|&k| match (s.get(k), r.get(k)) {
+        (Some(a), Some(b)) => a.addr != b.addr || a.bytes != b.bytes,
+        _ => true,
+    }) {
+        let at = s.get(k).or(r.get(k));
+        out.push(format!(
+            "{}: the code decodes differently with its symbols ({}) and without them ({}): a \
+             symbol inside an instruction (the CPU ignores symbols)",
+            at.map(|i| format!(
+                "{}+0x{:x}",
+                if i.symbol.is_empty() { "?" } else { &i.symbol },
+                i.addr - i.sym_addr
+            ))
+            .unwrap_or_default(),
+            show(s.get(k)),
+            show(r.get(k))
+        ));
+        return out;
+    }
+    let starts: BTreeSet<u64> = r.iter().map(|i| i.addr).collect();
+    let mut cut: Vec<String> = symbols
+        .iter()
+        .filter(|(_, a)| *a > begin && *a < end && !starts.contains(a))
+        .map(|(n, a)| format!("{n} (0x{a:x})"))
+        .collect();
+    cut.sort();
+    cut.dedup();
+    if !cut.is_empty() {
+        out.push(format!(
+            "symbols inside an instruction (every symbol of the code must start one): {}",
+            cut.join(", ")
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1418,8 +1487,14 @@ Disassembly of section .text:
   37:\tc4 e2 f3 f6 c0                                  \tmulx   rax,rcx,rax
   3c:\t66 48 0f 38 f6 c1                               \tadcx   rax,rcx
   42:\te8 00 00 00 00                                  \tcall   47 <pqv_fx_copy32+0x47>
-  47:\tc5 fc c2 c1 01                                  \tvcmpltps ymm0,ymm0,ymm1
-  4c:\t3e ff e0                                        \tnotrack jmp rax
+  47:\tc5 fd 66 c1                                     \tvpcmpgtd ymm0,ymm0,ymm1
+  4b:\tc5 f8 57 c0                                     \tvxorps xmm0,xmm0,xmm0
+  4f:\tc4 e3 7d 4c c1 20                               \tvpblendvb ymm0,ymm0,ymm1,ymm2
+  55:\t8b 04 25 10 00 00 00                            \tmov    eax,DWORD PTR ds:0x10
+  5c:\t48 a5                                           \tmovs   QWORD PTR es:[rdi],QWORD PTR ds:[rsi]
+  5e:\tf3 c3                                           \trepz ret
+  60:\t2e 74 00                                        \tcs je  63 <pqv_fx_copy32+0x63>
+  63:\t41 c3                                           \trex.B ret
 ";
 
     fn mk(text: &str) -> String {
@@ -1491,6 +1566,85 @@ Disassembly of section .text:
                 "66 0f 38 de c1       \taesdec xmm0,xmm1",
                 "`aesdec` is not on",
             ),
+            // Finding 1: a prefix left alone (a symbol or the end cuts the
+            // instruction it starts).
+            ("48                   \trex.W", "a prefix on its own"),
+            ("66                   \tdata16", "a prefix on its own"),
+            ("b8                   \t.byte 0xb8", "data or undecodable"),
+            // Finding 2: 66 and 67 on near branches (binutils 2.42 prints
+            // the 66 jcc as a plain `jne`).
+            ("66 0f 85 10 00       \tjne    9 <f+0x9>", "66, 67"),
+            ("66 e8 00 00          \tcallw  9 <f+0x9>", "66, 67"),
+            ("66 e9 00 00          \tjmpw   9 <f+0x9>", "66, 67"),
+            ("66 c3                \tretw", "66, 67"),
+            ("67 e8 00 00 00 00    \taddr32 call 9 <f+0x9>", "66, 67"),
+            ("66 eb 00             \tdata16 jmp 9 <f+0x9>", "66, 67"),
+            (
+                "66 48 e8 00 00 00 00 \tdata16 rex.W call 9 <f+0x9>",
+                "66, 67",
+            ),
+            ("67 e3 00             \tjecxz  9 <f+0x9>", "66, 67"),
+            // Finding 3: indirect and far jumps and calls, notrack or not.
+            ("ff e0                \tjmp    rax", "indirect or far"),
+            ("ff d0                \tcall   rax", "indirect or far"),
+            ("41 ff e3             \tjmp    r11", "indirect or far"),
+            (
+                "ff 25 00 00 00 00    \tjmp    QWORD PTR [rip+0x0]        # 9b <f+0x7b>",
+                "indirect or far",
+            ),
+            (
+                "ff 24 c5 00 00 00 00 \tjmp    QWORD PTR [rax*8+0x0]",
+                "indirect or far",
+            ),
+            (
+                "ff 2c 25 00 00 00 00 \tjmp    FWORD PTR ds:0x0",
+                "indirect or far",
+            ),
+            (
+                "ff 1c 25 00 00 00 00 \tcall   FWORD PTR ds:0x0",
+                "indirect or far",
+            ),
+            ("3e ff e0             \tnotrack jmp rax", "CET/MPX prefix"),
+            ("cb                   \tretf", "indirect or far"),
+            // Finding 5: estimates and floating-point arithmetic.
+            (
+                "0f 53 c1             \trcpps  xmm0,xmm1",
+                "`rcpps` is not on",
+            ),
+            (
+                "f3 0f 53 c1          \trcpss  xmm0,xmm1",
+                "`rcpss` is not on",
+            ),
+            (
+                "0f 52 c1             \trsqrtps xmm0,xmm1",
+                "`rsqrtps` is not on",
+            ),
+            (
+                "c5 f8 53 c1          \tvrcpps xmm0,xmm1",
+                "`vrcpps` is not on",
+            ),
+            (
+                "0f 58 c1             \taddps  xmm0,xmm1",
+                "`addps` is not on",
+            ),
+            (
+                "c5 fc c2 c1 01       \tvcmpltps ymm0,ymm0,ymm1",
+                "`vcmpltps` is not on",
+            ),
+            // Finding 9: segment, control and debug registers, APX.
+            ("8c e0                \tmov    eax,fs", "a segment register"),
+            ("8e d0                \tmov    ss,eax", "a segment register"),
+            (
+                "8c 00                \tmov    WORD PTR [rax],es",
+                "a segment register",
+            ),
+            ("0f a0                \tpush   fs", "a segment register"),
+            ("0f a9                \tpop    gs", "a segment register"),
+            ("0f 20 c0             \tmov    rax,cr0", "control, debug"),
+            ("44 0f 20 c0          \tmov    rax,cr8", "control, debug"),
+            ("0f 21 f8             \tmov    rax,dr7", "control, debug"),
+            ("d5 18 89 c0          \tmov    r16,rax", "REX2"),
+            ("d5 00 90             \t{rex2 0x0} nop", "REX2"),
         ] {
             let p = check_disassembly("x86_64", &mk(line));
             assert_eq!(p.len(), 1, "{line}: {p:?}");
@@ -1516,6 +1670,10 @@ Disassembly of section .text:
   18:\t54000040 \tb.eq\t20 <pqv_fx_copy32+0x20>  // b.none
   1c:\t9b017c00 \tmul\tx0, x0, x1
   20:\t0e205800 \tcnt\tv0.8b, v0.8b
+  24:\t9e670020 \tfmov\td0, x1
+  28:\t1e260020 \tfmov\tw0, s1
+  2c:\t4e608420 \tadd\tv0.8h, v1.8h, v0.8h
+  30:\td65f03c0 \tret\tx30
 ";
 
     #[test]
@@ -1545,6 +1703,23 @@ Disassembly of section .text:
             ("9ac04c00 \tcrc32x\tw0, w0, x0", "CRC32"),
             ("0ee0e000 \tpmull\tv0.1q, v0.1d, v0.1d", "polynomial"),
             ("4e9c9400 \tsdot\tv0.4s, v0.16b, v28.16b", "dot product"),
+            // Finding 3: indirect branches; `ret` only through x30.
+            ("d61f0120 \tbr\tx9", "indirect branch"),
+            ("d63f0120 \tblr\tx9", "indirect branch"),
+            ("d63f03c0 \tblr\tx30", "indirect branch"),
+            ("d65f0120 \tret\tx9", "indirect branch"),
+            // Finding 5: estimates and floating-point arithmetic.
+            ("4ea1d820 \tfrecpe\tv0.4s, v1.4s", "`frecpe` is not on"),
+            ("6ea1d820 \tfrsqrte\tv0.4s, v1.4s", "`frsqrte` is not on"),
+            ("4ea1c820 \turecpe\tv0.4s, v1.4s", "`urecpe` is not on"),
+            ("1e222820 \tfadd\ts0, s1, s2", "`fadd` is not on"),
+            // Finding 8: FP16 (the probe's encodings, binutils 2.42).
+            ("4e421420 \tfadd\tv0.8h, v1.8h, v2.8h", "`fadd` is not on"),
+            ("1ee70020 \tfmov\th0, w1", "FEAT_FP16"),
+            (
+                "0f00fc00 \tfmov\tv0.4h, #2.000000000000000000e+00",
+                "FEAT_FP16",
+            ),
         ] {
             let p = check_disassembly("aarch64", &mk(line));
             assert_eq!(p.len(), 1, "{line}: {p:?}");
@@ -1552,11 +1727,81 @@ Disassembly of section .text:
         }
     }
 
+    /// The static review's prefix split as binutils 2.42 printed it on the
+    /// runner (spike probe p5a, `x86cut.S`): `48` at the end of `f`, then
+    /// `g`'s `mov eax` and `mov ecx`. The CPU runs `movabs rax` then
+    /// `syscall`.
+    const CUT_SYM: &str = "
+Disassembly of section .text:
+
+0000000000000000 <f>:
+   0:\t90                                              \tnop
+   1:\t48                                              \trex.W
+
+0000000000000002 <g>:
+   2:\tb8 11 22 33 44                                  \tmov    eax,0x44332211
+   7:\tb9 00 00 00 0f                                  \tmov    ecx,0xf000000
+   c:\t05 44 33 22 11                                  \tadd    eax,0x11223344
+  11:\tc3                                              \tret
+";
+    const CUT_RAW: &str = "
+Disassembly of section .data:
+
+0000000000000000 <.data>:
+   0:\t90                                              \tnop
+   1:\t48 b8 11 22 33 44 b9 00 00 00                   \tmovabs rax,0xb944332211
+   b:\t0f 05                                           \tsyscall
+   d:\t44 33 22                                        \txor    r12d,DWORD PTR [rdx]
+  10:\t11 c3                                           \tadc    ebx,eax
+";
+
+    #[test]
+    fn decode_must_not_depend_on_symbols() {
+        let syms = [("f".to_string(), 0), ("g".to_string(), 2)];
+        // The listing alone already refuses the lone prefix.
+        assert!(check_disassembly("x86_64", CUT_SYM)
+            .iter()
+            .any(|p| p.contains("a prefix on its own")));
+        // The raw sweep sees what the CPU runs.
+        assert!(check_disassembly("x86_64", CUT_RAW)
+            .iter()
+            .any(|p| p.contains("`syscall`")));
+        let e = check_decode("x86_64", CUT_SYM, CUT_RAW, Some(".text"), 0, 0x12, &syms);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("decodes differently"), "{e:?}");
+        // Agreement, and a symbol that does not start an instruction.
+        let raw = CUT_SYM.replace(".text", ".data");
+        assert!(check_decode("x86_64", CUT_SYM, &raw, Some(".text"), 0, 0x12, &syms).is_empty());
+        let e = check_decode(
+            "x86_64",
+            CUT_SYM,
+            &raw,
+            Some(".text"),
+            0,
+            0x12,
+            &[("g".into(), 2), ("inner".into(), 3)],
+        );
+        assert!(e.len() == 1 && e[0].contains("inner (0x3)"), "{e:?}");
+        // A raw listing that does not cover the range.
+        let short = raw.replace(
+            "  11:\tc3                                              \tret\n",
+            "",
+        );
+        assert!(
+            check_decode("x86_64", CUT_SYM, &short, Some(".text"), 0, 0x12, &syms)[0]
+                .contains("ends at 0x11")
+        );
+        // aarch64: code must be whole words.
+        assert!(
+            check_decode("aarch64", "", "", None, 0x400002, 0x400010, &[])[0].contains("aligned")
+        );
+    }
+
     #[test]
     fn allowlist_sizes() {
         // Kept here so a change to the lists is a visible change.
-        assert!(x86_allowed().len() > 700, "{}", x86_allowed().len());
-        assert!(a64_allowed().len() > 300, "{}", a64_allowed().len());
+        assert!(x86_allowed().len() > 500, "{}", x86_allowed().len());
+        assert!(a64_allowed().len() > 250, "{}", a64_allowed().len());
         for m in [
             "vpaddd", "vpmuldq", "vpermq", "pshufb", "vpshufb", "popcnt", "jae", "cmovne",
         ] {
@@ -1570,10 +1815,28 @@ Disassembly of section .text:
             "emms",
             "fld",
             "kmovw",
+            "rcpps",
+            "rcpss",
+            "rsqrtps",
+            "rsqrtss",
+            "vrcpps",
+            "vrsqrtps",
+            "addps",
+            "vaddpd",
+            "mulsd",
+            "sqrtps",
+            "cvtsi2sd",
+            "vroundps",
+            "dpps",
+            "vcmpeqps",
+            "cmpltsd",
         ] {
             assert!(!x86_allowed().contains(m), "{m}");
         }
-        for m in ["eor3", "rax1", "svc", "mrs", "ld1w", "ptrue"] {
+        for m in [
+            "eor3", "rax1", "svc", "mrs", "ld1w", "ptrue", "fadd", "fmul", "frecpe", "frsqrte",
+            "urecpe", "ursqrte", "frecpx", "scvtf", "fcvtzs", "fcmeq", "fcvtl",
+        ] {
             assert!(!a64_allowed().contains(m), "{m}");
         }
     }

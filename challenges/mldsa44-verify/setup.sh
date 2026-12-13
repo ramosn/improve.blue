@@ -35,9 +35,11 @@ fail() {
     exit 1
 }
 lock=""
+private_cache=""
 cleanup() {
     if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
     if [ -n "$lock" ]; then rmdir "$lock" 2>/dev/null; fi
+    if [ -n "$private_cache" ]; then rm -rf "$private_cache"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -181,6 +183,24 @@ else
 fi
 mkdir -p "$cache" || fail "cannot create cache directory $cache"
 final=$cache/$key
+# Trust: the cache directory, and its entry if there is one, must be this
+# user's (not a link) and writable by no one else; otherwise another local
+# user could have published judge binaries there. An untrusted cache is not
+# used: this run builds into a private directory of its own and publishes
+# nothing.
+trusted_dir() { # $1
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    # Owner and permission bits: GNU stat, else BSD stat.
+    # shellcheck disable=SC2046 # stat's two words
+    set -- $(stat -c '%u %a' "$1" 2>/dev/null || stat -f '%u %Lp' "$1" 2>/dev/null) || return 1
+    [ "${1:-}" = "$(id -u)" ] && [ $((0${2:-777} & 022)) -eq 0 ]
+}
+if ! trusted_dir "$cache" || { [ -e "$final" ] && ! trusted_dir "$final"; }; then
+    echo "setup.sh: $cache (or its entry $key) is not this user's alone; building privately, publishing nothing" >&2
+    private_cache=$(mktemp -d) || fail "mktemp -d failed"
+    cache=$private_cache
+    final=$cache/$key
+fi
 
 # Cache protocol (as plutus-ml-dsa-44's setup.sh). Runs may race on one key
 # (preflight runs workspaces concurrently), so:
@@ -296,11 +316,13 @@ for path in native portable; do
         ct) args="--tool=memcheck --error-exitcode=99 --track-origins=yes -q $ref/ct" ;;
         callgrind) args="--tool=callgrind --toggle-collect=pqv_measured --collect-atstart=no --callgrind-out-file=/dev/null $ref/gcc" ;;
         esac
-        mkdir -m 700 "$st_dir/vg" || selftest "cannot make a scratch directory" false
-        # Valgrind's log (the launcher's fd 1023) is the run's stderr.
+        mkdir -m 700 "$st_dir/vg" && : >"$st_dir/log" && chmod 600 "$st_dir/log" ||
+            selftest "cannot make a scratch directory" false
+        # Valgrind's log (the launcher's fd 1023): a file outside the
+        # scratch directory; the launcher's own stderr after it.
         # shellcheck disable=SC2086 # $args: words
-        if ! judge/bin/pqvbox valgrind "$st_dir/vg" $args $path check \
-            <"$st_dir/cases" >"$st_dir/got" 2>"$st_dir/log" ||
+        if ! judge/bin/pqvbox valgrind "$st_dir/vg" "$st_dir/log" $args $path check \
+            <"$st_dir/cases" >"$st_dir/got" 2>>"$st_dir/log" ||
             [ "$(answers "$st_dir/got")" != "$want" ] ||
             { [ $tool = callgrind ] &&
                 [ "$(grep -c '^==[0-9]*== Collected : [0-9][0-9]*$' "$st_dir/log")" != 1 ]; }; then

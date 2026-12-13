@@ -1,0 +1,22 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: a jne with an operand-size prefix (66 0f 85: objdump prints a plain jne; AMD truncates the target to 16 bits)
+
+diff --git a/src/x86_64/zz_data16.S b/src/x86_64/zz_data16.S
+new file mode 100644
+index 0000000..36d0b84
+--- /dev/null
++++ b/src/x86_64/zz_data16.S
+@@ -0,0 +1,12 @@
++/* Preflight (static review finding 2): binutils 2.42 prints 66 0f 85 as
++ * `jne`, with the length Intel decodes; AMD CPUs take the 66 as a 16-bit
++ * operand size and decode the branch two bytes shorter. */
++#if defined(__ELF__)
++        .text
++pqv_pf_data16:
++        test    %eax, %eax
++        .byte   0x66, 0x0f, 0x85
++        .long   0
++        ret
++        .section .note.GNU-stack,"",@progbits
++#endif

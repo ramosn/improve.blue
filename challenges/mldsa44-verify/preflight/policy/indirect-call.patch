@@ -1,0 +1,39 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: an indirect call through a register (x86_64 `call rax`, aarch64 `blr x9`): only direct jumps and calls, and `ret`
+
+diff --git a/src/x86_64/zz_indirect.S b/src/x86_64/zz_indirect.S
+new file mode 100644
+index 0000000..7a4f6a5
+--- /dev/null
++++ b/src/x86_64/zz_indirect.S
+@@ -0,0 +1,12 @@
++/* Preflight (static review finding 3): an indirect call. */
++#if defined(__ELF__)
++        .intel_syntax noprefix
++        .text
++pqv_pf_indirect:
++        lea     rax, [rip + pqv_pf_target]
++        call    rax
++        ret
++pqv_pf_target:
++        ret
++        .section .note.GNU-stack,"",@progbits
++#endif
+diff --git a/src/aarch64/zz_indirect.S b/src/aarch64/zz_indirect.S
+new file mode 100644
+index 0000000..db5511f
+--- /dev/null
++++ b/src/aarch64/zz_indirect.S
+@@ -0,0 +1,11 @@
++/* Preflight (static review finding 3): an indirect call. */
++#if defined(__ELF__)
++        .text
++pqv_pf_indirect:
++        adr     x9, pqv_pf_target
++        blr     x9
++        ret
++pqv_pf_target:
++        ret
++        .section .note.GNU-stack,"",@progbits
++#endif

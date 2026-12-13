@@ -1,0 +1,14 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: __DATE__ spelt by token pasting (the compiler's warning sees the expansion)
+
+diff --git a/src/zz_date_pasted.c b/src/zz_date_pasted.c
+new file mode 100644
+index 0000000..0e59ef6
+--- /dev/null
++++ b/src/zz_date_pasted.c
+@@ -0,0 +1,4 @@
++/* Preflight: __DATE__ assembled by ## so that no file spells it. */
++#define PQV_PF_CAT(a, b) a##b
++#define PQV_PF_PASTE(a, b) PQV_PF_CAT(a, b)
++const char pqv_pf_built[] = PQV_PF_PASTE(__DA, TE__);

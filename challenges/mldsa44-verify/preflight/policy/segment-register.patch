@@ -1,0 +1,19 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: a segment register as an operand (mov eax, fs): x86_64 code uses only the general, vector and flag registers
+
+diff --git a/src/x86_64/zz_segment.S b/src/x86_64/zz_segment.S
+new file mode 100644
+index 0000000..addf849
+--- /dev/null
++++ b/src/x86_64/zz_segment.S
+@@ -0,0 +1,9 @@
++/* Preflight (static review finding 9): reading a segment register. */
++#if defined(__ELF__)
++        .intel_syntax noprefix
++        .text
++pqv_pf_segment:
++        mov     eax, fs
++        ret
++        .section .note.GNU-stack,"",@progbits
++#endif

@@ -145,6 +145,10 @@ pub const BUILD_DETECTION: [&str; 9] = [
 /// preprocessed pass cannot see them: refused in the source.
 pub const FILE_PROBES: [&str; 2] = ["__has_include", "__has_include_next"];
 pub const MAX_FILES: usize = 512;
+/// The nine trigraphs (C99 5.2.1.1), refused anywhere in a file.
+pub const TRIGRAPHS: [&str; 9] = [
+    "??=", "??(", "??/", "??)", "??'", "??<", "??!", "??>", "??-",
+];
 /// The architecture directories of `src/` (the Contract's native parts).
 pub const ARCH_DIRS: [&str; 2] = ["x86_64", "aarch64"];
 /// In an architecture directory's units' preprocessed output: builtins with
@@ -159,11 +163,25 @@ pub const ARCH_BUILTINS: [&str; 3] = [
     "__builtin_constant_p",
 ];
 /// GNU as directives refused in a `.S` file (case-insensitive): file reads
-/// at build time, text macros that could assemble a directive's name, and
+/// at build time, text macros that could assemble a directive's name,
 /// `.reloc` (a relocation of any type at any offset: bytes the object shows
-/// one way and the link writes another).
-pub const ASM_REFUSED: [&str; 10] = [
-    "include", "incbin", "macro", "endm", "irp", "irpc", "altmacro", "purgem", "exitm", "reloc",
+/// one way and the link writes another), and the ISA selection (`.arch`,
+/// `.arch_extension`, `.cpu`: the assembler's defaults are the ISA the rules
+/// allow, ARMv8.0 on aarch64).
+pub const ASM_REFUSED: [&str; 13] = [
+    "include",
+    "incbin",
+    "macro",
+    "endm",
+    "irp",
+    "irpc",
+    "altmacro",
+    "purgem",
+    "exitm",
+    "reloc",
+    "arch",
+    "arch_extension",
+    "cpu",
 ];
 
 /// Which part of the tree a file belongs to: the portable part, or the
@@ -359,9 +377,16 @@ fn idents(line: &str) -> Vec<(usize, &str)> {
     v
 }
 
-/// Normalises `dir/rel` without touching the filesystem; None if it leaves
-/// the tree (a `..` above the root) or is absolute.
-fn resolve(dir: &Path, rel: &str) -> Option<PathBuf> {
+/// Resolves `rel` (a quoted include) from `dir` (the including file's
+/// directory) as the compiler opens it, without touching the filesystem:
+/// None if it leaves the tree (a `..` above the root) or is absolute, or if
+/// a `..` follows a component that is not a directory of the tree (`dirs`:
+/// every directory of the tree, the root `""` included). The compiler opens
+/// `dir/a/../b.h` through the filesystem, so where `a` is not a directory of
+/// the tree that open fails and the compiler goes on to the next include
+/// directory (the system's, which may have an `a/`): lexically `b.h` would be
+/// a file of the tree, physically it is not.
+fn resolve(dir: &Path, rel: &str, dirs: &BTreeSet<PathBuf>) -> Option<PathBuf> {
     if rel.is_empty() || rel.contains('\\') || Path::new(rel).is_absolute() {
         return None;
     }
@@ -374,12 +399,30 @@ fn resolve(dir: &Path, rel: &str) -> Option<PathBuf> {
             Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
             Component::CurDir => {}
             Component::ParentDir => {
+                let here: PathBuf = parts.iter().collect();
+                if !dirs.contains(&here) {
+                    return None;
+                }
                 parts.pop()?;
             }
             _ => return None,
         }
     }
     Some(parts.iter().collect())
+}
+
+/// Every directory of the tree whose files are `files` (paths inside the
+/// tree): each file's ancestors, the root `""` included.
+fn tree_dirs(files: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let mut dirs = BTreeSet::from([PathBuf::new()]);
+    for f in files {
+        let mut p = f.parent();
+        while let Some(d) = p {
+            dirs.insert(d.to_path_buf());
+            p = d.parent();
+        }
+    }
+    dirs
 }
 
 /// Checks one file's text (`rel`: its path inside the tree, `files`: every
@@ -400,7 +443,18 @@ pub fn scan_source(
             return;
         }
     };
+    // Trigraphs are replaced in translation phase 1, before lines are spliced
+    // and comments removed (`??/` + newline ends a line inside a comment):
+    // looked for in the raw text, comments and literals included.
+    for (n, line) in text.lines().enumerate() {
+        for tri in TRIGRAPHS {
+            if line.contains(tri) {
+                problems.push(format!("{name}:{}: trigraph {tri}", n + 1));
+            }
+        }
+    }
     let dir = rel.parent().unwrap_or(Path::new(""));
+    let dirs = tree_dirs(files);
     let part = part_of(rel);
     let headers = arch_headers(part);
     if is_asm(rel) {
@@ -409,13 +463,6 @@ pub fn scan_source(
     // Both keep every newline, so their lines pair up.
     for (n, (line, code)) in stripped.lines().zip(blanked.lines()).enumerate() {
         let at = format!("{name}:{}", n + 1);
-        for tri in [
-            "??=", "??(", "??/", "??)", "??'", "??<", "??!", "??>", "??-",
-        ] {
-            if line.contains(tri) {
-                problems.push(format!("{at}: trigraph {tri}"));
-            }
-        }
         let t = line.trim_start();
         // `%:` is always the digraph (`#`, and `%:%:` is `##`): there is no
         // other C token it can be part of.
@@ -445,7 +492,7 @@ pub fn scan_source(
                         )),
                     }
                 } else if let Some(p) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
-                    let found = resolve(dir, p).filter(|r| files.contains(r));
+                    let found = resolve(dir, p, &dirs).filter(|r| files.contains(r));
                     match found {
                         None if p != INTERFACE_HEADER => problems.push(format!(
                             "{at}: #include \"{p}\": not a file of src/ (quoted includes resolve inside src/, or name pqverify.h)"
@@ -695,7 +742,7 @@ pub fn scan_asm(name: &str, text: &str, problems: &mut Vec<String>) {
         if ASM_REFUSED.contains(&d.as_str()) {
             problems.push(format!(
                 "{name}:{n}: .{d}: refused in assembly (no file reads, no assembler text macros, \
-                 no explicit relocations; use the C preprocessor)"
+                 no explicit relocations, no ISA selection; use the C preprocessor)"
             ));
         }
     }
@@ -743,6 +790,68 @@ pub fn scan_preprocessed_asm(unit: &str, pre: &str, inside: impl Fn(&str) -> boo
     }
     if problems.is_empty() && pre.trim().is_empty() && !unit.is_empty() {
         // An empty unit is fine (an architecture's file guarded by #if).
+    }
+    problems.into_iter().collect()
+}
+
+/// A line marker of `cc -E` output (`# <line> "<file>" <flags>`): the file
+/// and whether flag 1 (entering a file) is set.
+fn line_marker(line: &str) -> Option<(&str, bool)> {
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let file = line.split('"').nth(1)?;
+    let enter = line
+        .rsplit('"')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .any(|f| f == "1");
+    Some((file, enter))
+}
+
+/// Every file `cc -E` output `pre` went through (its line markers' files),
+/// pseudo-files (`<built-in>`, `<command-line>`, `<stdin>`) left out.
+pub fn entered_files(pre: &str) -> BTreeSet<String> {
+    pre.lines()
+        .filter_map(line_marker)
+        .map(|(f, _)| f)
+        .filter(|f| !f.starts_with('<'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The preprocessor's own record of what a file of the tree included: every
+/// file that `cc -E` output `pre` of unit `unit` shows entered (a line marker
+/// with flag 1) from a file of the tree (`tree`) must be a file of the tree
+/// or one `allowed(includer, file)` accepts (the closure of the headers the
+/// includer's part may include). Catches whatever reaches a header outside
+/// the tree that the source pass resolved differently from the compiler.
+pub fn foreign_includes(
+    unit: &str,
+    pre: &str,
+    tree: impl Fn(&str) -> bool,
+    allowed: impl Fn(&str, &str) -> bool,
+) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    let mut current = String::new();
+    for line in pre.lines() {
+        let Some((file, enter)) = line_marker(line) else {
+            continue;
+        };
+        if enter
+            && tree(&current)
+            && !file.starts_with('<')
+            && !tree(file)
+            && !allowed(&current, file)
+        {
+            problems.insert(format!(
+                "{unit}: {current} includes {file}, which is neither a file of src/ nor one of \
+                 the headers its part may include (RULES.md)"
+            ));
+        }
+        current = file.to_string();
     }
     problems.into_iter().collect()
 }
@@ -1449,15 +1558,124 @@ mod tests {
 
     #[test]
     fn resolve_stays_inside() {
+        let files: BTreeSet<PathBuf> = ["a/b/x.h", "a/c.h", "a/y.h", "emmintrin.h"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let dirs = tree_dirs(&files);
         assert_eq!(
-            resolve(Path::new("a/b"), "../c.h"),
+            resolve(Path::new("a/b"), "../c.h", &dirs),
             Some(PathBuf::from("a/c.h"))
         );
-        assert_eq!(resolve(Path::new(""), "../c.h"), None);
+        assert_eq!(resolve(Path::new(""), "../c.h", &dirs), None);
+        // `..` only after a directory of the tree: the compiler opens the
+        // path through the filesystem.
         assert_eq!(
-            resolve(Path::new("a"), "./x/../y.h"),
+            resolve(Path::new("a"), "./b/../y.h", &dirs),
             Some(PathBuf::from("a/y.h"))
         );
+        assert_eq!(resolve(Path::new("a"), "./x/../y.h", &dirs), None);
+        assert_eq!(
+            resolve(Path::new(""), "sanitizer/../emmintrin.h", &dirs),
+            None
+        );
+        assert_eq!(
+            resolve(Path::new(""), "a/../emmintrin.h", &dirs),
+            Some(PathBuf::from("emmintrin.h"))
+        );
+        // A file is not a directory.
+        assert_eq!(resolve(Path::new("a"), "c.h/../y.h", &dirs), None);
+    }
+
+    #[test]
+    fn decoy_header_is_refused() {
+        // The build review's decoy: an empty emmintrin.h in the tree, and an
+        // include through a directory the tree does not have, which gcc and
+        // clang resolve in their own include directory
+        // (`/usr/lib/gcc/x86_64-linux-gnu/13/include/sanitizer/`).
+        let e = tree(&[
+            (
+                "a.c",
+                "#include \"sanitizer/../emmintrin.h\"\nint f(void) { return 0; }\n",
+            ),
+            ("emmintrin.h", ""),
+        ])
+        .unwrap_err();
+        assert!(e.len() == 1 && e[0].contains("not a file of src/"), "{e:?}");
+        // Through a directory the tree has, it is the tree's file.
+        assert!(tree(&[
+            (
+                "a.c",
+                "#include \"sub/../h.h\"\nint f(void) { return 0; }\n"
+            ),
+            ("h.h", ""),
+            ("sub/k.h", ""),
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn foreign_includes_from_the_markers() {
+        // gcc-13 -E as the runner printed it for the decoy (relative unit).
+        let pre = "# 0 \"a.c\"\n# 0 \"<built-in>\"\n# 0 \"<command-line>\"\n\
+                   # 1 \"/usr/include/stdc-predef.h\" 1 3 4\n# 0 \"<command-line>\" 2\n# 1 \"a.c\"\n\
+                   # 1 \"/usr/lib/gcc/x86_64-linux-gnu/13/include/stdint.h\" 1 3 4\n\
+                   # 9 \"/usr/include/stdint.h\" 1 3 4\n# 10 \"/usr/lib/gcc/x86_64-linux-gnu/13/include/stdint.h\" 2 3 4\n\
+                   # 2 \"a.c\" 2\n# 1 \"x86_64/../h.h\" 1\nint x;\n# 3 \"a.c\" 2\n\
+                   # 1 \"/usr/lib/gcc/x86_64-linux-gnu/13/include/sanitizer/../emmintrin.h\" 1 3 4\n\
+                   # 1 \"/usr/lib/gcc/x86_64-linux-gnu/13/include/xmmintrin.h\" 1 3 4\n";
+        let tree = |f: &str| !f.starts_with('/') && !f.starts_with('<');
+        let closure: BTreeSet<String> = [
+            "/usr/lib/gcc/x86_64-linux-gnu/13/include/stdint.h",
+            "/usr/include/stdint.h",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let e = foreign_includes("a.c", pre, tree, |_, f| closure.contains(f));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].contains(
+                "a.c includes /usr/lib/gcc/x86_64-linux-gnu/13/include/sanitizer/../emmintrin.h"
+            ),
+            "{e:?}"
+        );
+        // What a system header includes is its own business.
+        assert!(!e[0].contains("xmmintrin"));
+        let all = entered_files(pre);
+        assert!(
+            all.contains("/usr/include/stdc-predef.h") && !all.iter().any(|f| f.starts_with('<'))
+        );
+    }
+
+    #[test]
+    fn trigraphs_anywhere() {
+        // The static review's comment trick: `??/` + newline ends the
+        // comment's line with a backslash, so `*` and `/` close it and the
+        // #include is compiled.
+        let e = src("/* *??/\n/\n#include <sys/syscall.h>\n/* */\nint x;\n");
+        assert!(e.iter().any(|p| p == "a.c:1: trigraph ??/"), "{e:?}");
+        assert!(src("const char *s = \"what??!\";\n")
+            .iter()
+            .any(|p| p.contains("trigraph ??!")));
+        assert!(src("// why??\nint x;\n").is_empty());
+    }
+
+    #[test]
+    fn isa_selection_is_refused_in_assembly() {
+        for bad in [
+            ".arch armv8.2-a+fp16\n",
+            "  .arch_extension fp16\n",
+            ".cpu cortex-a76\n",
+            ".ARCH_EXTENSION sha3\n",
+        ] {
+            let e = src_at("x86_64/s.S", bad);
+            assert!(
+                e.len() == 1 && e[0].contains("ISA selection"),
+                "{bad:?}: {e:?}"
+            );
+        }
+        assert!(src_at("x86_64/s.S", "x.arch: .cfi_startproc\n").is_empty());
     }
 
     #[test]

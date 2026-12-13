@@ -1,0 +1,12 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: __DATE__ in the tree (a build must not depend on when it runs: -Wdate-time is an error)
+
+diff --git a/src/zz_date.c b/src/zz_date.c
+new file mode 100644
+index 0000000..ddb1e7a
+--- /dev/null
++++ b/src/zz_date.c
+@@ -0,0 +1,2 @@
++/* Preflight: what the tree compiles to may not depend on the date. */
++const char pqv_pf_built[] = __DATE__;

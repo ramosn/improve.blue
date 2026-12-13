@@ -1,6 +1,6 @@
 Challenge: mldsa44-verify
 Builds-on: baseline
-Summary: policy: the aarch64 native path calls a svc in the linked C library through an indirect branch; rejected by the emulated run's system-call filter (verify, x86_64 judge)
+Summary: policy: the aarch64 native path calls a svc in the linked C library through a `ret` to an address it computed (x30 set by hand: `br`/`blr` are refused by the build); rejected by the emulated run's system-call filter (verify, x86_64 judge)
 
 diff --git a/src/aarch64/verify.c b/src/aarch64/verify.c
 index 72cd59d..5961791 100644
@@ -24,12 +24,14 @@ new file mode 100644
 index 0000000..0daffbd
 --- /dev/null
 +++ b/src/aarch64/zz_gadget.S
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,25 @@
 +/* Preflight: no svc in the tree's code, yet a system call. The native entry
 + * scans forward from its return address for a `svc #0` word in the C
 + * library linked after the tree, and branches to it with getppid's number
-+ * in x8 (an indirect branch: no relocation, nothing the static checks can
-+ * follow). Under the emulator the launcher's filter must kill the run. */
++ * in x8, by a `ret` through x30 set by hand (the build refuses `br` and
++ * `blr`; `ret` must stay, and its target is not a static fact). Under the
++ * emulator the launcher's filter must kill the run (if it does not, the C
++ * library code after the svc returns to the svc again: a loop, a timeout). */
 +        .text
 +        .p2align 2
 +        .globl  pqv_pf_gadget
@@ -43,8 +45,7 @@ index 0000000..0daffbd
 +        sub     x9, x9, #4
 +        stp     x29, x30, [sp, #-16]!
 +        mov     x8, #173
-+        blr     x9
-+        ldp     x29, x30, [sp], #16
++        mov     x30, x9
 +        ret
 +#if defined(__ELF__)
 +        .section .note.GNU-stack,"",%progbits

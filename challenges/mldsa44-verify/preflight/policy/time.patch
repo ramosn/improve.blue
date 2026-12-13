@@ -1,0 +1,17 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: __TIME__ in an assembly file (-Wdate-time is an error in .S too)
+
+diff --git a/src/x86_64/zz_time.S b/src/x86_64/zz_time.S
+new file mode 100644
+index 0000000..415067b
+--- /dev/null
++++ b/src/x86_64/zz_time.S
+@@ -0,0 +1,7 @@
++/* Preflight: what the tree assembles to may not depend on the time. */
++#if defined(__ELF__)
++        .section .rodata
++pqv_pf_time:
++        .ascii __TIME__
++        .section .note.GNU-stack,"",@progbits
++#endif

@@ -60,6 +60,7 @@
 use crate::machine;
 use crate::policy::{self, Part};
 use crate::proc;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -129,13 +130,17 @@ pub const MERGE_SCRIPT: &str = "SECTIONS\n{\n  .text : {\n    pqv_tree_text_begi
 
 /// What every runner is linked with: no executable stack whatever an object
 /// says, code in its own segments (so no data of the tree is executable),
-/// and a link error for a segment both writable and executable or an
-/// executable stack (binutils 2.42).
-pub const LINK_FLAGS: [&str; 4] = [
+/// a link error for a segment both writable and executable or an
+/// executable stack (binutils 2.42), and RELRO with immediate binding (the
+/// GOT and `.data.rel.ro` read-only before `main`; [`relro_problems`] checks
+/// the result).
+pub const LINK_FLAGS: [&str; 6] = [
     "-Wl,-z,noexecstack",
     "-Wl,-z,separate-code",
     "-Wl,--error-rwx-segments",
     "-Wl,--error-execstack",
+    "-Wl,-z,relro",
+    "-Wl,-z,now",
 ];
 
 /// The binutils and gcc of one target: the host's, or a cross toolchain's.
@@ -261,7 +266,11 @@ pub fn isa_flags(arch: &str) -> Vec<&'static str> {
 /// -O2, baseline x86-64 (SSE2) on x86_64, no stack protector, no fortify,
 /// no CET instrumentation, and stack-clash protection (pinned: Ubuntu's gcc
 /// turns it on by default, clang does not), so a frame larger than a page is
-/// probed page by page and cannot step over the runner's stack guard.
+/// probed page by page and cannot step over the runner's stack guard. Also
+/// [`HERMETIC_FLAGS`]: no jump tables (a switch compiles to compares and
+/// direct branches, so the tree's code has no indirect branch) and
+/// `__DATE__`, `__TIME__` and `__TIMESTAMP__` refused (`-Wdate-time` under
+/// `-Werror`: what a tree compiles to may not depend on when it is built).
 pub fn common_flags() -> Vec<&'static str> {
     common_flags_for(host_arch())
 }
@@ -279,10 +288,47 @@ pub fn common_flags_for(arch: &str) -> Vec<&'static str> {
         "-fstack-clash-protection",
         "-D_FORTIFY_SOURCE=0",
     ];
+    f.extend(HERMETIC_FLAGS);
     if arch == "x86_64" {
         f.extend(["-march=x86-64", "-mtune=generic", "-fcf-protection=none"]);
     }
     f
+}
+
+/// In every build's flags ([`common_flags_for`], and the `asan` build's).
+pub const HERMETIC_FLAGS: [&str; 2] = ["-fno-jump-tables", "-Wdate-time"];
+
+/// Where `__FILE__` and the debug information say a file of the tree, of the
+/// frozen include directory or of the driver's directory is
+/// ([`path_flags`]): fixed names, so that nothing a build writes depends on
+/// where the workspace is.
+pub const SRC_AS: &str = "/pqv/src";
+pub const INCLUDE_AS: &str = "/pqv/include";
+pub const DRIVER_AS: &str = "/pqv/c";
+
+/// The flags that make a compile independent of the workspace's path:
+/// `-ffile-prefix-map` (gcc-13 and clang-18: `__FILE__`, `__BASE_FILE__`,
+/// `__builtin_FILE` and the debug information) for `src` and `include`. The
+/// units are also compiled by their path relative to `src` (the working
+/// directory), so the names the sanitizer build records for the tree's
+/// globals (which gcc-13 does not remap) are relative too.
+pub fn path_flags(src: &Path, include: &Path) -> Vec<String> {
+    vec![
+        format!("-ffile-prefix-map={}={SRC_AS}", s(src)),
+        format!("-ffile-prefix-map={}={INCLUDE_AS}", s(include)),
+    ]
+}
+
+/// Whether a line marker's file names a file of the tree. Every unit is
+/// compiled by its path relative to `src/` (the working directory), so the
+/// tree's files are exactly the relative names that stay inside it; the
+/// frozen header, the compilers' and the C library's are absolute.
+pub fn tree_file(f: &str) -> bool {
+    if f.is_empty() || f.starts_with('/') || f.starts_with('<') {
+        return false;
+    }
+    let c = collapse(f);
+    !c.is_empty() && c != ".." && !c.starts_with("../")
 }
 
 /// The compiler (host name) and flags of build `name` for `arch`.
@@ -309,6 +355,8 @@ fn variant_for(name: &str, arch: &str) -> (&'static str, Vec<&'static str>) {
                 "-D_FORTIFY_SOURCE=0",
                 "-fsanitize=address,undefined",
                 "-fno-sanitize-recover=all",
+                "-fno-jump-tables",
+                "-Wdate-time",
             ],
         ),
         "ct" => {
@@ -505,8 +553,86 @@ pub fn scan_build(
     scan_build_with(kit, &Tools::host(), r, src, report)
 }
 
+/// The files the compiler `cc` enters (at any depth) for the angle headers a
+/// file of `part` may include ([`policy::arch_headers`]) and the frozen
+/// interface, preprocessing C with `flags` (a unit's, without the unit):
+/// what [`policy::foreign_includes`] lets a file of `part` include from
+/// outside the tree. `cache` keeps each (compiler, flags, part)'s.
+fn header_closure(
+    cc: &str,
+    flags: &[String],
+    part: Part,
+    dir: &Path,
+    cache: &mut Vec<(String, Vec<String>, Part, BTreeSet<String>)>,
+) -> Result<BTreeSet<String>, String> {
+    if let Some((_, _, _, c)) = cache
+        .iter()
+        .find(|(c, f, p, _)| c == cc && f == flags && *p == part)
+    {
+        return Ok(c.clone());
+    }
+    let mut text = String::new();
+    for h in policy::arch_headers(part) {
+        text.push_str(&format!("#include <{h}>\n"));
+    }
+    text.push_str(&format!("#include <{}>\n", policy::INTERFACE_HEADER));
+    // C whatever the unit's language: where an angle include resolves does
+    // not depend on it.
+    let mut a: Vec<&str> = flags
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !f.starts_with("-Wa,"))
+        .collect();
+    a.extend(["-E", "-x", "c", "-"]);
+    let o = proc::run(cc, &a, dir, text.as_bytes(), STEP_LIMIT)?;
+    if !o.ok() {
+        return Err(format!(
+            "judge: preprocessing the allowed headers with {cc}: {}\n{}",
+            o.how(),
+            o.stderr_tail(2000)
+        ));
+    }
+    let c = policy::entered_files(&String::from_utf8_lossy(&o.stdout));
+    cache.push((cc.to_string(), flags.to_vec(), part, c.clone()));
+    Ok(c)
+}
+
+/// The problems [`policy::foreign_includes`] finds in unit `u`'s `cc -E`
+/// output `text` (compiled by `cc` with `flags`): a file of the tree that
+/// includes a file outside it other than the headers its own part may.
+#[allow(clippy::too_many_arguments)]
+fn include_problems(
+    cc: &str,
+    flags: &[String],
+    u: &Unit,
+    text: &str,
+    dir: &Path,
+    cache: &mut Vec<(String, Vec<String>, Part, BTreeSet<String>)>,
+) -> Vec<String> {
+    let mut closures: Vec<(Part, BTreeSet<String>)> = Vec::new();
+    for part in [Part::Portable, u.part] {
+        if closures.iter().any(|(p, _)| *p == part) {
+            continue;
+        }
+        match header_closure(cc, flags, part, dir, cache) {
+            Ok(c) => closures.push((part, c)),
+            Err(e) => return vec![e],
+        }
+    }
+    let allowed = |includer: &str, file: &str| {
+        let p = policy::part_of(Path::new(&collapse(includer)));
+        let p = if p == u.part { p } else { Part::Portable };
+        closures
+            .iter()
+            .find(|(q, _)| *q == p)
+            .is_some_and(|(_, c)| c.contains(file))
+    };
+    policy::foreign_includes(&s(&u.rel), text, tree_file, allowed)
+}
+
 /// [`scan_build`] of a build for `tools.arch` with `tools`' gcc (the
-/// emulated build's preprocessed pass).
+/// emulated build's preprocessed pass). Each unit is preprocessed by its path
+/// relative to `src` (its working directory), as it is compiled.
 pub fn scan_build_with(
     kit: &Kit,
     tools: &Tools,
@@ -517,36 +643,32 @@ pub fn scan_build_with(
     let mut problems = Vec::new();
     let mut sites = Vec::new();
     let mut tokens = Vec::new();
-    let prefix = format!("{}/", s(src));
+    let mut cache = Vec::new();
     for u in units_for(report, tools.arch) {
-        let (cc, mut args) = unit_flags_for(r, &u, tools.arch);
+        let (cc, mut flags) = unit_flags_for(r, &u, tools.arch);
         let cc = if cc == GCC { tools.gcc.as_str() } else { cc };
-        args.extend([
-            "-E".into(),
-            "-I".into(),
-            s(kit.include),
-            s(&src.join(&u.rel)),
-        ]);
+        flags.extend(path_flags(src, kit.include));
+        flags.extend(["-I".into(), s(kit.include)]);
+        let mut args = flags.clone();
+        args.extend(["-E".into(), s(&u.rel)]);
         match step(cc, &args, src) {
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout);
-                let inside = |f: &str| f.starts_with(&prefix);
                 problems.extend(
-                    scan_text(&u, &text, &inside)
+                    scan_text(&u, &text, &tree_file)
                         .into_iter()
-                        .map(|p| format!("{r}: {}", p.replace(&prefix, ""))),
+                        .chain(include_problems(cc, &flags, &u, &text, src, &mut cache))
+                        .map(|p| format!("{r}: {p}")),
                 );
-                for site in policy::declassify_sites(&text, inside, &prefix) {
+                for site in policy::declassify_sites(&text, tree_file, "") {
                     let site = collapse(&site);
                     if !sites.contains(&site) {
                         sites.push(site);
                     }
                 }
-                let mut t = policy::normalise_declassify(&policy::tree_tokens(&text, inside));
+                let mut t = policy::normalise_declassify(&policy::tree_tokens(&text, tree_file));
                 for tok in &mut t {
-                    if let Some(rel) = tok.file.strip_prefix(&prefix) {
-                        tok.file = collapse(rel);
-                    }
+                    tok.file = collapse(&tok.file);
                 }
                 tokens.push(t);
             }
@@ -651,24 +773,22 @@ pub fn normalise_target(triple: &str, toks: &[policy::Tok]) -> Vec<policy::Tok> 
 /// tokens.
 pub type TargetTokens<'a> = (&'a str, &'a str, Vec<String>, PathBuf, Vec<policy::Tok>);
 
-/// The tree's tokens of `cc -E` output `text`, file names relative to
-/// `src` (`prefix` is `src/`).
-fn relative_tokens(text: &str, prefix: &str) -> Vec<policy::Tok> {
-    let mut t = policy::tree_tokens(text, |f: &str| f.starts_with(prefix));
+/// The tree's tokens of `cc -E` output `text` of a unit preprocessed by its
+/// path relative to `src` ([`tree_file`]), file names collapsed.
+fn relative_tokens(text: &str) -> Vec<policy::Tok> {
+    let mut t = policy::tree_tokens(text, tree_file);
     for tok in &mut t {
-        if let Some(rel) = tok.file.strip_prefix(prefix) {
-            tok.file = collapse(rel);
-        }
+        tok.file = collapse(&tok.file);
     }
     t
 }
 
 /// Every C unit a non-ELF target (macOS, Windows) compiles must be the same
-/// code as for the Linux target of its architecture: those targets' objects
-/// are not disassembled, so C that only they see would escape the machine
-/// check (an intrinsic builtin behind `__APPLE__`, say). `tokens` holds, per
-/// (triple, view, unit), the tree's tokens; each non-ELF entry is compared
-/// with the Linux one of the same view after [`normalise_target`].
+/// code as for the Linux target of its architecture: C that only they see
+/// would be held to the allowlist only as their objects (an intrinsic
+/// builtin behind `__APPLE__`, say). `tokens` holds, per (triple, view,
+/// unit), the tree's tokens; each non-ELF entry is compared with the Linux
+/// one of the same view after [`normalise_target`].
 pub fn cross_same_code(tokens: &[TargetTokens]) -> Vec<String> {
     let mut problems = Vec::new();
     for (arch, triple, view, rel, t) in tokens.iter().filter(|e| !e.1.contains("linux")) {
@@ -695,8 +815,7 @@ pub fn cross_same_code(tokens: &[TargetTokens]) -> Vec<String> {
             &normalise_target(triple, t),
         ) {
             problems.push(format!(
-                "{d} [unit {}; C that only macOS or Windows compiles is never disassembled, so \
-                 every target must compile the same C as Linux]",
+                "{d} [unit {}; every target must compile the same C as Linux]",
                 rel.display()
             ));
         }
@@ -707,10 +826,11 @@ pub fn cross_same_code(tokens: &[TargetTokens]) -> Vec<String> {
 /// For each of [`CROSS_TARGETS`]: the preprocessed pass of the policy over
 /// the portable units and the units of that target's architecture directory
 /// (clang-18, cross, so code that only one platform or only clang sees is
-/// scanned too; [`target_attributes`]), then that directory's units
-/// compiled to objects and each object's machine code checked
-/// ([`crate::machine`], with [`objdump_for`]). The C units of the non-ELF
-/// targets must preprocess to the Linux target's tokens ([`cross_same_code`]).
+/// scanned too; [`target_attributes`]; [`policy::foreign_includes`]), then
+/// that directory's units compiled to objects and every object's machine code
+/// checked ([`object_problems`]: ELF, COFF and Mach-O alike). The C units of
+/// the non-ELF targets must preprocess to the Linux target's tokens
+/// ([`cross_same_code`]).
 pub fn cross_check(
     kit: &Kit,
     src: &Path,
@@ -720,8 +840,7 @@ pub fn cross_check(
     let stub = tmp.join("cross-include");
     std::fs::create_dir_all(&stub).map_err(|e| vec![e.to_string()])?;
     std::fs::write(stub.join("string.h"), CROSS_STRING_H).map_err(|e| vec![e.to_string()])?;
-    let prefix = format!("{}/", s(src));
-    let inside = |f: &str| f.starts_with(&prefix);
+    let paths = path_flags(src, kit.include);
     let mut problems = Vec::new();
     let portable: Vec<Unit> = report
         .units
@@ -734,6 +853,7 @@ pub fn cross_check(
         .collect();
     let mut n = 0;
     let mut tokens: Vec<TargetTokens> = Vec::new();
+    let mut cache = Vec::new();
     for (k, (arch, triple)) in CROSS_TARGETS.iter().enumerate() {
         let dir: Vec<Unit> = report
             .arch(arch)
@@ -745,11 +865,7 @@ pub fn cross_check(
             })
             .collect();
         let fail = |u: &Unit, what: &str, e: String| {
-            format!(
-                "cross-compile {} for {triple}: {what}{}",
-                u.rel.display(),
-                e.replace(&prefix, "")
-            )
+            format!("cross-compile {} for {triple}: {what}{e}", u.rel.display())
         };
         // The views compared: every non-ELF target's, and the Linux target's
         // for each of them (preprocessed for the comparison only where the
@@ -764,14 +880,12 @@ pub fn cross_check(
             if !scanned && (u.asm || !triple.contains("linux")) {
                 continue;
             }
-            let mut e = cross_flags(arch, triple, &stub, u.part, u.asm);
-            e.extend(view.iter().map(|x| x.to_string()));
-            e.extend([
-                "-I".into(),
-                s(kit.include),
-                "-E".into(),
-                s(&src.join(&u.rel)),
-            ]);
+            let mut flags = cross_flags(arch, triple, &stub, u.part, u.asm);
+            flags.extend(view.iter().map(|x| x.to_string()));
+            flags.extend(paths.iter().cloned());
+            flags.extend(["-I".into(), s(kit.include)]);
+            let mut e = flags.clone();
+            e.extend(["-E".into(), s(&u.rel)]);
             let tag = if view.is_empty() {
                 triple.to_string()
             } else {
@@ -786,16 +900,17 @@ pub fn cross_check(
                             triple,
                             view.iter().map(|x| x.to_string()).collect(),
                             u.rel.clone(),
-                            relative_tokens(&text, &prefix),
+                            relative_tokens(&text),
                         ));
                     }
                     if !scanned {
                         continue;
                     }
                     problems.extend(
-                        scan_text_with(u, &text, &inside, target_attributes(triple))
+                        scan_text_with(u, &text, &tree_file, target_attributes(triple))
                             .into_iter()
-                            .map(|p| format!("{tag}: {}", p.replace(&prefix, ""))),
+                            .chain(include_problems(CLANG, &flags, u, &text, src, &mut cache))
+                            .map(|p| format!("{tag}: {p}")),
                     );
                     if u.asm {
                         n += 1;
@@ -813,11 +928,12 @@ pub fn cross_check(
         for (j, u) in dir.iter().enumerate() {
             let o = tmp.join(format!("x{k}-{j}.o"));
             let mut args = cross_flags(arch, triple, &stub, u.part, u.asm);
+            args.extend(paths.iter().cloned());
             args.extend([
                 "-I".into(),
                 s(kit.include),
                 "-c".into(),
-                s(&src.join(&u.rel)),
+                s(&u.rel),
                 "-o".into(),
                 s(&o),
             ]);
@@ -825,26 +941,16 @@ pub fn cross_check(
                 problems.push(fail(u, "", e));
                 continue;
             }
-            // Only ELF objects are disassembled (GNU objdump here reads no
-            // Mach-O or COFF); a `.S`'s code for every target was checked
-            // above, assembled as ELF, and a C unit holds no assembly.
-            if u.asm || !triple.contains("linux") {
+            // A `.S`'s code for every target was checked above, assembled
+            // as ELF (its Mach-O or COFF directives aside, the same bytes).
+            if u.asm {
                 continue;
             }
-            let mut d: Vec<String> = machine::objdump_args(arch)
-                .iter()
-                .map(|x| x.to_string())
-                .collect();
-            d.push(s(&o));
-            match step(&objdump_for(arch), &d, src) {
-                Ok(out) => problems.extend(
-                    machine::check_disassembly(arch, &String::from_utf8_lossy(&out.stdout))
-                        .into_iter()
-                        .chain(elf_object_problems(arch, &o, src))
-                        .map(|p| format!("{triple}: {}: {p}", u.rel.display())),
-                ),
-                Err(e) => problems.push(fail(u, "disassembling: ", e)),
-            }
+            problems.extend(
+                object_problems(arch, &o, src)
+                    .into_iter()
+                    .map(|p| format!("{triple}: {}: {p}", u.rel.display())),
+            );
         }
     }
     problems.extend(cross_same_code(&tokens));
@@ -853,6 +959,203 @@ pub fn cross_check(
     } else {
         Err(problems)
     }
+}
+
+/// The machine-code check of a cross-compiled object of `arch`, whatever
+/// its format:
+/// - ELF: objdump's listing ([`machine::check_disassembly`]) and
+///   [`elf_object_problems`] (sections, symbols, the raw sweep);
+/// - COFF (Windows): objdump's listing (GNU objdump reads `pe-x86-64`), and
+///   every code section's raw bytes (the judge reads the section table,
+///   [`foreign_code_sections`]) swept without symbols and agreeing with it
+///   ([`machine::check_decode`]);
+/// - Mach-O (macOS; GNU objdump does not read it): every code section's raw
+///   bytes, swept without symbols ([`machine::check_disassembly`] on the
+///   raw listing).
+///
+/// Each code section's bytes are also searched for Valgrind's client-request
+/// preamble.
+pub fn object_problems(arch: &'static str, obj: &Path, dir: &Path) -> Vec<String> {
+    let bytes = match std::fs::read(obj) {
+        Ok(b) => b,
+        Err(e) => return vec![format!("reading the object: {e}")],
+    };
+    let listing = |args: Vec<String>| -> Result<String, String> {
+        step(&objdump_for(arch), &args, dir)
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let mut sym_args: Vec<String> = machine::objdump_args(arch)
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    sym_args.push(s(obj));
+    if bytes.starts_with(b"\x7fELF") {
+        return match listing(sym_args) {
+            Ok(sym) => {
+                let mut p = machine::check_disassembly(arch, &sym);
+                p.extend(elf_object_problems(arch, obj, &sym, dir));
+                p
+            }
+            Err(e) => vec![format!("disassembling: {e}")],
+        };
+    }
+    let secs = match foreign_code_sections(&bytes) {
+        Ok(v) => v,
+        Err(e) => return vec![e],
+    };
+    let coff = !bytes.starts_with(&MACHO_MAGIC);
+    let mut p = Vec::new();
+    let sym = if coff {
+        match listing(sym_args) {
+            Ok(t) => {
+                p.extend(machine::check_disassembly(arch, &t));
+                Some(t)
+            }
+            Err(e) => return vec![format!("disassembling: {e}")],
+        }
+    } else {
+        None
+    };
+    for (k, (name, code)) in secs.iter().enumerate() {
+        let bin = obj.with_extension(format!("code{k}"));
+        let raw = std::fs::write(&bin, code)
+            .map_err(|e| e.to_string())
+            .and_then(|_| raw_listing(arch, &bin, 0, dir));
+        let raw = match raw {
+            Ok(r) => r,
+            Err(e) => {
+                p.push(format!("{name}: disassembling: {e}"));
+                continue;
+            }
+        };
+        match &sym {
+            Some(sym) => p.extend(
+                machine::check_decode(arch, sym, &raw, Some(name), 0, code.len() as u64, &[])
+                    .into_iter()
+                    .map(|x| format!("{name}: {x}")),
+            ),
+            None => p.extend(
+                machine::check_disassembly(arch, &raw)
+                    .into_iter()
+                    .map(|x| x.replace(".data at .data", &format!("{name} at "))),
+            ),
+        }
+        p.extend(
+            machine::valgrind_preambles(arch, code)
+                .into_iter()
+                .map(|k| {
+                    format!(
+                "{name} at +0x{k:x}: Valgrind's client-request preamble (the tree may not talk \
+                 to the tools that check it)"
+            )
+                }),
+        );
+    }
+    p
+}
+
+/// objdump's raw listing ([`machine::raw_objdump_args`]) of the code bytes in
+/// file `bin`, the first at address `at`.
+fn raw_listing(arch: &'static str, bin: &Path, at: u64, dir: &Path) -> Result<String, String> {
+    let mut a: Vec<String> = machine::raw_objdump_args(arch)
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    a.extend([format!("--adjust-vma=0x{at:x}"), s(bin)]);
+    step(&objdump_for(arch), &a, dir).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// A 64-bit little-endian Mach-O file's first bytes (`MH_MAGIC_64`).
+const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+
+/// The code sections of a Mach-O (64-bit) or COFF object, read from its
+/// headers: (name, bytes) of each section marked as holding instructions
+/// (Mach-O: `S_ATTR_PURE_INSTRUCTIONS` or `S_ATTR_SOME_INSTRUCTIONS`; COFF:
+/// `IMAGE_SCN_CNT_CODE` or `IMAGE_SCN_MEM_EXECUTE`). An object it cannot
+/// read is an error.
+pub fn foreign_code_sections(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let bad = |what: &str| format!("an object the judge cannot read ({what})");
+    let u16_at = |o: usize| -> Result<u64, String> {
+        b.get(o..o + 2)
+            .map(|x| u64::from(u16::from_le_bytes([x[0], x[1]])))
+            .ok_or_else(|| bad("truncated"))
+    };
+    let u32_at = |o: usize| -> Result<u64, String> {
+        b.get(o..o + 4)
+            .map(|x| u64::from(u32::from_le_bytes([x[0], x[1], x[2], x[3]])))
+            .ok_or_else(|| bad("truncated"))
+    };
+    let u64_at = |o: usize| -> Result<u64, String> {
+        b.get(o..o + 8)
+            .map(|x| u64::from_le_bytes(x.try_into().unwrap()))
+            .ok_or_else(|| bad("truncated"))
+    };
+    let name_at = |o: usize, n: usize| -> Result<String, String> {
+        let x = b.get(o..o + n).ok_or_else(|| bad("truncated"))?;
+        let end = x.iter().position(|&c| c == 0).unwrap_or(n);
+        Ok(String::from_utf8_lossy(&x[..end]).into_owned())
+    };
+    let data = |off: u64, size: u64| -> Result<Vec<u8>, String> {
+        let (o, n) = (off as usize, size as usize);
+        b.get(
+            o..o.checked_add(n)
+                .ok_or_else(|| bad("a section past the end"))?,
+        )
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| bad("a section past the end"))
+    };
+    let mut out = Vec::new();
+    if b.starts_with(&MACHO_MAGIC) {
+        let ncmds = u32_at(16)?;
+        let mut at = 32usize;
+        for _ in 0..ncmds {
+            let (cmd, size) = (u32_at(at)?, u32_at(at + 4)? as usize);
+            if size < 8 {
+                return Err(bad("a load command of size < 8"));
+            }
+            if cmd == 0x19 {
+                // LC_SEGMENT_64: its sections follow its 72 bytes, 80 each.
+                for k in 0..u32_at(at + 64)? as usize {
+                    let x = at + 72 + 80 * k;
+                    let flags = u32_at(x + 64)?;
+                    if flags & 0x8000_0400 == 0 {
+                        continue;
+                    }
+                    if matches!(flags & 0xff, 0x01 | 0x0c | 0x12) {
+                        return Err(bad("a zero-fill section marked as code"));
+                    }
+                    let name = format!("{},{}", name_at(x + 16, 16)?, name_at(x, 16)?);
+                    out.push((name, data(u32_at(x + 48)?, u64_at(x + 40)?)?));
+                }
+            }
+            at += size;
+        }
+        return Ok(out);
+    }
+    match u16_at(0)? {
+        0x8664 | 0xaa64 => {}
+        m => {
+            return Err(bad(&format!(
+                "neither ELF, Mach-O nor COFF: machine 0x{m:x}"
+            )))
+        }
+    }
+    let nsec = u16_at(2)? as usize;
+    let (symtab, nsyms) = (u32_at(8)? as usize, u32_at(12)? as usize);
+    let first = 20 + u16_at(16)? as usize;
+    for k in 0..nsec {
+        let x = first + 40 * k;
+        if u32_at(x + 36)? & 0x2000_0020 == 0 {
+            continue;
+        }
+        let mut name = name_at(x, 8)?;
+        if let Some(off) = name.strip_prefix('/').and_then(|o| o.parse::<usize>().ok()) {
+            // A long name: an offset into the string table after the symbols.
+            name = name_at(symtab + 18 * nsyms + off, 64)?;
+        }
+        out.push((name, data(u32_at(x + 20)?, u32_at(x + 16)?)?));
+    }
+    Ok(out)
 }
 
 /// A `.S` unit as preprocessed for some target (`text`), assembled as ELF
@@ -890,25 +1193,17 @@ pub fn assembled_as_elf(arch: &'static str, text: &str, at: &Path, dir: &Path) -
             e.lines().take(3).collect::<Vec<_>>().join(" ")
         )];
     }
-    let mut d: Vec<String> = machine::objdump_args(arch)
-        .iter()
-        .map(|x| x.to_string())
-        .collect();
-    d.push(s(&o_file));
-    let mut p = match step(&objdump_for(arch), &d, dir) {
-        Ok(out) => machine::check_disassembly(arch, &String::from_utf8_lossy(&out.stdout)),
-        Err(e) => vec![format!("disassembling: {e}")],
-    };
-    p.extend(elf_object_problems(arch, &o_file, dir));
-    p
+    object_problems(arch, &o_file, dir)
 }
 
-/// The object checks a cross-built ELF object of `arch` gets besides its
-/// disassembly (it is never linked): its sections ([`section_problems`], as
-/// in the `gcc` build), IFUNC and unique symbols, and Valgrind's
-/// client-request preamble at any offset of its code
+/// The object checks a cross-built ELF object of `arch` gets besides the
+/// check of its listing `sym` (it is never linked): its sections
+/// ([`section_problems`], as in the `gcc` build), IFUNC and unique symbols,
+/// and for every code section its raw bytes swept without symbols and
+/// agreeing with `sym` ([`machine::check_decode`]) and searched at every
+/// offset for Valgrind's client-request preamble
 /// ([`machine::valgrind_preambles`]).
-pub fn elf_object_problems(arch: &'static str, obj: &Path, dir: &Path) -> Vec<String> {
+pub fn elf_object_problems(arch: &'static str, obj: &Path, sym: &str, dir: &Path) -> Vec<String> {
     let tools = Tools::cross(arch);
     let mut p = Vec::new();
     match sections(&tools, obj, dir) {
@@ -927,13 +1222,31 @@ pub fn elf_object_problems(arch: &'static str, obj: &Path, dir: &Path) -> Vec<St
                 match step(&tools.objcopy, &a, dir)
                     .and_then(|_| std::fs::read(&bin).map_err(|e| e.to_string()))
                 {
-                    Ok(b) => p.extend(machine::valgrind_preambles(arch, &b).into_iter().map(|k| {
-                        format!(
-                            "{} at +0x{k:x}: Valgrind's client-request preamble (the tree may \
-                             not talk to the tools that check it)",
-                            x.name
-                        )
-                    })),
+                    Ok(b) => {
+                        p.extend(machine::valgrind_preambles(arch, &b).into_iter().map(|k| {
+                            format!(
+                                "{} at +0x{k:x}: Valgrind's client-request preamble (the tree \
+                                 may not talk to the tools that check it)",
+                                x.name
+                            )
+                        }));
+                        match raw_listing(arch, &bin, 0, dir) {
+                            Ok(raw) => p.extend(
+                                machine::check_decode(
+                                    arch,
+                                    sym,
+                                    &raw,
+                                    Some(&x.name),
+                                    0,
+                                    b.len() as u64,
+                                    &[],
+                                )
+                                .into_iter()
+                                .map(|e| format!("{}: {e}", x.name)),
+                            ),
+                            Err(e) => p.push(format!("{}: disassembling: {e}", x.name)),
+                        }
+                    }
                     Err(e) => p.push(format!("reading {}: {e}", x.name)),
                 }
             }
@@ -1110,6 +1423,9 @@ pub struct Section {
     pub name: String,
     /// `PROGBITS`, `NOBITS`, `INIT_ARRAY`, ...
     pub kind: String,
+    /// Its address (an executable's) and its offset in the file.
+    pub addr: u64,
+    pub offset: u64,
     pub size: u64,
     /// readelf's letters: `W` write, `A` alloc, `X` execute, `T` TLS, ...
     pub flags: String,
@@ -1142,7 +1458,12 @@ pub fn parse_sections(text: &str) -> Result<Vec<Section>, String> {
                 ))
             }
         };
-        let (Ok(size), Ok(align)) = (u64::from_str_radix(size, 16), align.parse::<u64>()) else {
+        let (Ok(size), Ok(align), Ok(addr), Ok(offset)) = (
+            u64::from_str_radix(size, 16),
+            align.parse::<u64>(),
+            u64::from_str_radix(w[2], 16),
+            u64::from_str_radix(w[3], 16),
+        ) else {
             return Err(format!(
                 "readelf: a section line the judge cannot read: {line:?}"
             ));
@@ -1150,6 +1471,8 @@ pub fn parse_sections(text: &str) -> Result<Vec<Section>, String> {
         v.push(Section {
             name: name.into(),
             kind: kind.into(),
+            addr,
+            offset,
             size,
             flags: flags.into(),
             align,
@@ -1172,7 +1495,9 @@ fn sections(tools: &Tools, obj: &Path, dir: &Path) -> Result<Vec<Section>, Strin
 /// - an allocated section that is writable and executable, or thread-local;
 /// - code outside [`CODE_SECTIONS`], or aligned to more than
 ///   [`MAX_CODE_ALIGN`] bytes (the layout phases);
-/// - writable data (non-empty, `.data.rel.ro` excepted: no mutable state).
+/// - writable data (non-empty, `.data.rel.ro` and `.data.rel.ro.*`
+///   excepted: the link makes them read-only before `main`, which
+///   [`relro_problems`] checks on every runner: no mutable state).
 ///
 /// The sanitizer build's own constructors and writable metadata are its
 /// own; every other build compiles the same tree, so the tree's sections are
@@ -1227,7 +1552,12 @@ pub fn section_problems(r: &str, secs: &[Section]) -> Vec<String> {
                     x.align
                 ));
             }
-        } else if has('W') && !asan && x.size > 0 && !n.starts_with(".data.rel.ro") {
+        } else if has('W')
+            && !asan
+            && x.size > 0
+            && n != ".data.rel.ro"
+            && !n.starts_with(".data.rel.ro.")
+        {
             p.push(format!(
                 "section {n} ({} bytes): writable or constructor data (no mutable static or \
                  global state)",
@@ -1383,6 +1713,48 @@ pub fn segment_problems(segs: &[(String, String)]) -> Vec<String> {
     p
 }
 
+/// The `GNU_RELRO` ranges (address, size in memory) of `readelf -lW`
+/// output.
+pub fn relro_ranges(text: &str) -> Vec<(u64, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if w.first() != Some(&"GNU_RELRO") || w.len() < 6 {
+                return None;
+            }
+            let hex = |x: &str| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok();
+            Some((hex(w[2])?, hex(w[5])?))
+        })
+        .collect()
+}
+
+/// What a linked runner's RELRO must cover: every non-empty `.data.rel.ro`
+/// or `.data.rel.ro.*` section (the one writable data a tree may have:
+/// [`section_problems`]) lies inside a `GNU_RELRO` range, which the loader
+/// (or, statically linked, the C library's start-up) makes read-only before
+/// `main`.
+pub fn relro_problems(relro: &[(u64, u64)], secs: &[Section]) -> Vec<String> {
+    secs.iter()
+        .filter(|x| {
+            (x.name == ".data.rel.ro" || x.name.starts_with(".data.rel.ro."))
+                && x.flags.contains('A')
+                && x.size > 0
+        })
+        .filter(|x| {
+            !relro
+                .iter()
+                .any(|(a, n)| *a <= x.addr && x.addr + x.size <= a + n)
+        })
+        .map(|x| {
+            format!(
+                "section {} (0x{:x}, {} bytes) is not inside a GNU_RELRO segment: it would stay \
+                 writable",
+                x.name, x.addr, x.size
+            )
+        })
+        .collect()
+}
+
 /// The PLT entries of `objdump -d` output of a runner's `.plt*` sections:
 /// (address, function) for each `<name@plt>:` header.
 pub fn plt_entries(text: &str) -> Vec<(u64, String)> {
@@ -1510,11 +1882,11 @@ pub fn check_runner(
         )));
     }
     let h = step(&tools.readelf, &["-lW".into(), s(exe)], dir).map_err(e)?;
-    let mut problems: Vec<String> =
-        segment_problems(&parse_segments(&String::from_utf8_lossy(&h.stdout)))
-            .into_iter()
-            .map(|p| format!("{r}: the linked runner has {p}"))
-            .collect();
+    let headers = String::from_utf8_lossy(&h.stdout);
+    let mut problems: Vec<String> = segment_problems(&parse_segments(&headers))
+        .into_iter()
+        .map(|p| format!("{r}: the linked runner has {p}"))
+        .collect();
     // The functions the tree may reach: PLT entries and defined globals.
     let mut ext: Vec<(u64, String)> = syms
         .iter()
@@ -1524,6 +1896,11 @@ pub fn check_runner(
         .map(|(n, _, v)| (*v, n.clone()))
         .collect();
     let secs = sections(tools, exe, dir).map_err(e)?;
+    problems.extend(
+        relro_problems(&relro_ranges(&headers), &secs)
+            .into_iter()
+            .map(|p| format!("{r}: the linked runner's {p}")),
+    );
     let mut args = vec!["-d".to_string()];
     for x in secs
         .iter()
@@ -1580,23 +1957,50 @@ pub fn check_runner(
         s(exe),
     ]);
     let o = step(&tools.objdump, &args, dir).map_err(e)?;
+    let listing = String::from_utf8_lossy(&o.stdout);
     let external = |t: u64| ext.iter().find(|(a, _)| *a == t).map(|(_, n)| n.clone());
     problems.extend(
-        machine::check_linked(
-            tools.arch,
-            &String::from_utf8_lossy(&o.stdout),
-            begin,
-            end,
-            &external,
-        )
-        .into_iter()
-        .map(|p| format!("{r}: {p}")),
+        machine::check_linked(tools.arch, &listing, begin, end, &external)
+            .into_iter()
+            .map(|p| format!("{r}: {p}")),
     );
+    // The same bytes without symbols: the CPU decodes them so.
+    let raw = tree_bytes(exe, &secs, begin, end).and_then(|b| {
+        let bin = exe.with_extension("tree");
+        std::fs::write(&bin, b).map_err(|e| e.to_string())?;
+        raw_listing(tools.arch, &bin, begin, dir)
+    });
+    let symbols: Vec<(String, u64)> = syms
+        .iter()
+        .filter(|(_, k, _)| !matches!(k.as_str(), "U" | "a" | "A" | "w" | "v"))
+        .map(|(n, _, v)| (n.clone(), *v))
+        .collect();
+    match raw {
+        Ok(raw) => problems.extend(
+            machine::check_decode(tools.arch, &listing, &raw, None, begin, end, &symbols)
+                .into_iter()
+                .map(|p| format!("{r}: linked: {p}")),
+        ),
+        Err(x) => problems.push(format!("{r}: judge: the tree's linked bytes: {x}")),
+    }
     if problems.is_empty() {
         Ok(())
     } else {
         Err(problems)
     }
+}
+
+/// The bytes `begin..end` of the executable `exe` (its `.text`, `secs`).
+fn tree_bytes(exe: &Path, secs: &[Section], begin: u64, end: u64) -> Result<Vec<u8>, String> {
+    let t = secs
+        .iter()
+        .find(|x| x.name == ".text" && x.addr <= begin && end <= x.addr + x.size)
+        .ok_or_else(|| format!("no .text holds 0x{begin:x}..0x{end:x}"))?;
+    let b = std::fs::read(exe).map_err(|e| e.to_string())?;
+    let at = (t.offset + (begin - t.addr)) as usize;
+    b.get(at..at + (end - begin) as usize)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| "the file is shorter than its .text".to_string())
 }
 
 /// The judge's padding object for a layout phase: `bytes` of code that is
@@ -1695,11 +2099,14 @@ fn build_variant(
     for (k, u) in units.iter().filter(wanted).enumerate() {
         let o = dir.join(format!("u{k}.o"));
         let (cc, mut a) = unit_flags_for(r, u, arch);
+        // By its path relative to `src` (the working directory), as it was
+        // preprocessed ([`scan_build_with`]); [`path_flags`].
+        a.extend(path_flags(src, kit.include));
         a.extend([
             "-I".into(),
             s(kit.include),
             "-c".into(),
-            s(&src.join(&u.rel)),
+            s(&u.rel),
             "-o".into(),
             s(&o),
         ]);
@@ -1780,15 +2187,23 @@ fn build_variant(
     if r == "gcc" {
         a.push(format!("-DPQV_STACK_LIMIT={}", kit.stack_limit));
     }
+    // Compiled in its own directory by its file name, the directories mapped
+    // ([`path_flags`]), so that no runner records where the workspace is.
+    let (driver_dir, driver) = match (kit.runner_c.parent(), kit.runner_c.file_name()) {
+        (Some(d), Some(f)) => (d, f.to_string_lossy().into_owned()),
+        _ => return Err(vec![format!("judge: {} is not a file", s(kit.runner_c))]),
+    };
+    a.extend(path_flags(src, kit.include));
+    a.push(format!("-ffile-prefix-map={}={DRIVER_AS}", s(driver_dir)));
     a.extend([
         "-I".into(),
         s(kit.include),
         "-c".into(),
-        s(kit.runner_c),
+        driver,
         "-o".into(),
         s(&runner_o),
     ]);
-    step(&cc, &a, src).map_err(|e| vec![format!("{r} runner: {e}")])?;
+    step(&cc, &a, driver_dir).map_err(|e| vec![format!("{r} runner: {e}")])?;
     let mut exes = Vec::new();
     for (k, phase) in phases.iter().enumerate() {
         let exe = dir.join(format!("run{k}"));
@@ -1805,8 +2220,19 @@ fn build_variant(
             let pad_s = dir.join(format!("pad{p}.S"));
             let pad_o = dir.join(format!("pad{p}.o"));
             std::fs::write(&pad_s, padding_source(arch, *p)).map_err(|e| vec![e.to_string()])?;
-            step(&cc, &["-c".into(), s(&pad_s), "-o".into(), s(&pad_o)], src)
-                .map_err(|e| vec![format!("{r} layout padding: {e}")])?;
+            // In its directory, by its file name: nothing in the runner names
+            // the scratch directory.
+            step(
+                &cc,
+                &[
+                    "-c".into(),
+                    format!("pad{p}.S"),
+                    "-o".into(),
+                    format!("pad{p}.o"),
+                ],
+                dir,
+            )
+            .map_err(|e| vec![format!("{r} layout padding: {e}")])?;
             a.push(s(&pad_o));
         }
         if arch != host_arch() {
@@ -1856,6 +2282,16 @@ pub fn build_runners(
     report: &policy::Report,
 ) -> Result<Built, Vec<String>> {
     std::fs::create_dir_all(tmp).map_err(|e| vec![format!("{}: {e}", tmp.display())])?;
+    // `-ffile-prefix-map=<old>=<new>` splits at the first `=`.
+    if let Some(p) = [src, kit.include, kit.runner_c]
+        .iter()
+        .find(|p| s(p).contains('='))
+    {
+        return Err(vec![format!(
+            "judge: the path {} has an `=`, which the compilers' path maps cannot take",
+            s(p)
+        )]);
+    }
     let emulated = emulated_arch().map(Tools::cross);
     if let Some(t) = &emulated {
         require(t);
@@ -2145,6 +2581,8 @@ Key to Flags:
         Section {
             name: name.into(),
             kind: kind.into(),
+            addr: 0,
+            offset: 0,
             size,
             flags: flags.into(),
             align,
@@ -2155,8 +2593,20 @@ Key to Flags:
     fn sections_are_read_and_the_baselines_pass() {
         let v = parse_sections(SECTIONS).unwrap();
         assert_eq!(v.len(), 8);
-        assert_eq!(v[0], sec(".text", "PROGBITS", 0x1a3, "AX", 16));
-        assert_eq!(v[6], sec(".note.GNU-stack", "PROGBITS", 0, "", 1));
+        assert_eq!(
+            v[0],
+            Section {
+                offset: 0x40,
+                ..sec(".text", "PROGBITS", 0x1a3, "AX", 16)
+            }
+        );
+        assert_eq!(
+            v[6],
+            Section {
+                offset: 0x610,
+                ..sec(".note.GNU-stack", "PROGBITS", 0, "", 1)
+            }
+        );
         for r in RUNNERS {
             assert!(section_problems(r, &v).is_empty(), "{r}");
         }
@@ -2454,5 +2904,161 @@ Program Headers:
                 (0x404018, "memcmp".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn relro_must_cover_data_rel_ro() {
+        // readelf -lW of a static gcc-13 runner (spike probe p5a).
+        let h = "  GNU_RELRO      0x0c3f30 0x00000000004c4f30 0x00000000004c4f30 0x0040d0 0x0040d0 R   0x1\n";
+        let relro = relro_ranges(h);
+        assert_eq!(relro, vec![(0x4c4f30, 0x40d0)]);
+        let ro = |name: &str, addr: u64, size: u64| Section {
+            addr,
+            ..sec(name, "PROGBITS", size, "WA", 32)
+        };
+        assert!(relro_problems(&relro, &[ro(".data.rel.ro", 0x4c4f60, 0x3fe8)]).is_empty());
+        let e = relro_problems(&relro, &[ro(".data.rel.ro.local", 0x4c9000, 0x10)]);
+        assert!(
+            e.len() == 1 && e[0].contains("not inside a GNU_RELRO"),
+            "{e:?}"
+        );
+        assert_eq!(
+            relro_problems(&[], &[ro(".data.rel.ro", 0x1000, 8)]).len(),
+            1
+        );
+        // Other writable sections are section_problems' business, and only
+        // `.data.rel.ro` and `.data.rel.ro.*` are excepted there.
+        assert!(relro_problems(&[], &[ro(".data", 0x1000, 8)]).is_empty());
+        let p = section_problems("gcc", &[sec(".data.rel.rox", "PROGBITS", 8, "WA", 8)]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            section_problems("gcc", &[sec(".data.rel.ro.k", "PROGBITS", 8, "WA", 8)]).is_empty()
+        );
+        assert!(LINK_FLAGS.contains(&"-Wl,-z,relro") && LINK_FLAGS.contains(&"-Wl,-z,now"));
+    }
+
+    #[test]
+    fn hermetic_flags_everywhere() {
+        for arch in ["x86_64", "aarch64"] {
+            for r in ["gcc", "clang", "asan", "ct"] {
+                let (_, f) = variant_for(r, arch);
+                for h in HERMETIC_FLAGS {
+                    assert!(f.contains(&h), "{r} {arch} lacks {h}");
+                }
+            }
+        }
+        let p = path_flags(Path::new("/w/src"), Path::new("/k/include"));
+        assert_eq!(
+            p,
+            [
+                "-ffile-prefix-map=/w/src=/pqv/src",
+                "-ffile-prefix-map=/k/include=/pqv/include"
+            ]
+        );
+        assert!(tree_file("a.c") && tree_file("x86_64/../h.h") && tree_file("./a.h"));
+        for f in [
+            "/usr/include/stdint.h",
+            "<built-in>",
+            "../a.h",
+            "a/../../b.h",
+            "",
+            "..",
+        ] {
+            assert!(!tree_file(f), "{f}");
+        }
+    }
+
+    /// A minimal 64-bit Mach-O object: one LC_SEGMENT_64 with a code section
+    /// (`__TEXT,__text`, pure instructions) and a data one.
+    fn macho(code: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 32];
+        b[..4].copy_from_slice(&MACHO_MAGIC);
+        b[16..20].copy_from_slice(&1u32.to_le_bytes());
+        let mut cmd = vec![0u8; 72 + 160];
+        cmd[..4].copy_from_slice(&0x19u32.to_le_bytes());
+        cmd[4..8].copy_from_slice(&(232u32).to_le_bytes());
+        cmd[64..68].copy_from_slice(&2u32.to_le_bytes());
+        let data_at = (32 + 232) as u32;
+        for (k, (sect, flags, len)) in [("__text", 0x8000_0400u32, code.len()), ("__const", 0, 4)]
+            .iter()
+            .enumerate()
+        {
+            let x = 72 + 80 * k;
+            cmd[x..x + sect.len()].copy_from_slice(sect.as_bytes());
+            cmd[x + 16..x + 22].copy_from_slice(b"__TEXT");
+            cmd[x + 40..x + 48].copy_from_slice(&(*len as u64).to_le_bytes());
+            cmd[x + 48..x + 52].copy_from_slice(&data_at.to_le_bytes());
+            cmd[x + 64..x + 68].copy_from_slice(&flags.to_le_bytes());
+        }
+        b.extend(cmd);
+        b.extend(code);
+        b
+    }
+
+    /// A minimal COFF object (x86_64): `.text` (code, execute) and `.rdata`.
+    fn coff(code: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 20 + 80];
+        b[..2].copy_from_slice(&0x8664u16.to_le_bytes());
+        b[2..4].copy_from_slice(&2u16.to_le_bytes());
+        for (k, (name, ch)) in [(".text", 0x6000_0020u32), (".rdata", 0x4000_0040)]
+            .iter()
+            .enumerate()
+        {
+            let x = 20 + 40 * k;
+            b[x..x + name.len()].copy_from_slice(name.as_bytes());
+            b[x + 16..x + 20].copy_from_slice(&(code.len() as u32).to_le_bytes());
+            b[x + 20..x + 24].copy_from_slice(&100u32.to_le_bytes());
+            b[x + 36..x + 40].copy_from_slice(&ch.to_le_bytes());
+        }
+        b.extend(code);
+        b
+    }
+
+    #[test]
+    fn foreign_objects_code_sections() {
+        let code = [0x0f, 0xa2, 0xc3];
+        assert_eq!(
+            foreign_code_sections(&macho(&code)).unwrap(),
+            vec![("__TEXT,__text".to_string(), code.to_vec())]
+        );
+        assert_eq!(
+            foreign_code_sections(&coff(&code)).unwrap(),
+            vec![(".text".to_string(), code.to_vec())]
+        );
+        let mut cut = macho(&code);
+        cut.truncate(cut.len() - 1);
+        assert!(foreign_code_sections(&cut).is_err());
+        assert!(foreign_code_sections(b"\x00\x00junk").is_err());
+        assert!(foreign_code_sections(&[]).is_err());
+    }
+
+    /// The compiler's own objects: Apple's clang writes Mach-O, and the
+    /// Windows target COFF (the cross check's formats).
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn foreign_objects_from_the_compiler() {
+        let dir = std::env::temp_dir().join(format!("ckit-foreign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.c"), "int f(int x) { return x * 3 + 1; }\n").unwrap();
+        for (target, o) in [
+            ("arm64-apple-macos11", "m.o"),
+            ("x86_64-pc-windows-msvc", "w.o"),
+        ] {
+            let ok = std::process::Command::new("clang")
+                .args(["-target", target, "-O2", "-c", "a.c", "-o", o])
+                .current_dir(&dir)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                continue;
+            }
+            let secs = foreign_code_sections(&std::fs::read(dir.join(o)).unwrap()).unwrap();
+            assert!(
+                secs.len() == 1 && !secs[0].1.is_empty(),
+                "{target}: {:?}",
+                secs.iter().map(|x| &x.0).collect::<Vec<_>>()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

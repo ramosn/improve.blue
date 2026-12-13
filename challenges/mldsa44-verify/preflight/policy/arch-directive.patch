@@ -1,0 +1,20 @@
+Challenge: mldsa44-verify
+Builds-on: baseline
+Summary: policy: .arch_extension in assembly (FP16 arithmetic past the ARMv8.0 the rules allow)
+
+diff --git a/src/aarch64/zz_fp16.S b/src/aarch64/zz_fp16.S
+new file mode 100644
+index 0000000..e2786a7
+--- /dev/null
++++ b/src/aarch64/zz_fp16.S
+@@ -0,0 +1,10 @@
++/* Preflight (static review finding 8): the assembler's ISA raised from
++ * inside the file. */
++#if defined(__ELF__)
++        .arch_extension fp16
++        .text
++pqv_pf_fp16:
++        fadd    v0.8h, v0.8h, v1.8h
++        ret
++        .section .note.GNU-stack,"",@progbits
++#endif

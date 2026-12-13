@@ -44,7 +44,18 @@ fn instr(
     side: &str,
 ) -> f64 {
     let bytes = runner::encode(&cases.iter().map(MlDsaCase::input).collect::<Vec<_>>());
-    let r = runner::callgrind(root, exe, path, &bytes, names, judge::VALGRIND_LIMIT);
+    // The reference is counted first: once it gave exactly one total, a
+    // candidate's run without one is the candidate's failure.
+    let reference_counted = side == "candidate";
+    let r = runner::callgrind(
+        root,
+        exe,
+        path,
+        &bytes,
+        names,
+        judge::VALGRIND_LIMIT,
+        reference_counted,
+    );
     match r {
         Ok(total) => total as f64 / cases.len().max(1) as f64,
         Err(Fail::Candidate(e)) if side == "candidate" => {
@@ -177,6 +188,9 @@ fn layout_shifts(runners: &[PathBuf], root: &Path) -> String {
 
 fn main() {
     judge::on_panic(judge::Shape::Bench);
+    // No process of this user may read this one's memory or environment
+    // (CB_SEED).
+    ckit::proc::undumpable();
     let root = std::env::current_dir().expect("cwd");
     let seed = judge::seed().unwrap_or_else(|e| bench_error(true, &e));
     let phases = judge::LAYOUT_PHASES.len();
@@ -241,16 +255,26 @@ fn main() {
             ),
         }
     }
+    // The candidate: every runner a timed run uses (each layout phase's on
+    // the native path), so that no timed child differs from a checked one,
+    // even in where its code sits.
     for path in CodePath::BOTH {
-        let exe = first(&candidate, &candidate_portable, path);
-        match runner::check(&exe, path, &bytes, &names, &root, judge::NATIVE_LIMIT) {
-            Ok(c) => {
-                if let Some(w) = first_wrong(&work, &c.answers) {
-                    bench_error(false, &format!("{path} path: {w}"));
+        let exes = match path {
+            CodePath::Native => candidate.clone(),
+            CodePath::Portable => candidate_portable.clone(),
+        };
+        for exe in exes {
+            match runner::check(&exe, path, &bytes, &names, &root, judge::NATIVE_LIMIT) {
+                Ok(c) => {
+                    if let Some(w) = first_wrong(&work, &c.answers) {
+                        bench_error(false, &format!("{path} path: {w}"));
+                    }
                 }
+                Err(Fail::Candidate(e)) => {
+                    bench_error(false, &format!("workload, {path} path: {e}"))
+                }
+                Err(Fail::Infra(e)) => bench_error(true, &format!("workload, {path} path: {e}")),
             }
-            Err(Fail::Candidate(e)) => bench_error(false, &format!("workload, {path} path: {e}")),
-            Err(Fail::Infra(e)) => bench_error(true, &format!("workload, {path} path: {e}")),
         }
     }
     let entry = match runner::native_entry(&candidate[0], &root, judge::NATIVE_LIMIT) {
@@ -261,14 +285,6 @@ fn main() {
 
     let cg = &work[..judge::CALLGRIND_CASES.min(n)];
     let cg_names = &names[..cg.len()];
-    let instr_c = instr(
-        &root,
-        &candidate[0],
-        CodePath::Native,
-        cg,
-        cg_names,
-        "candidate",
-    );
     let instr_r = instr(
         &root,
         &reference[0],
@@ -276,6 +292,14 @@ fn main() {
         cg,
         cg_names,
         "reference",
+    );
+    let instr_c = instr(
+        &root,
+        &candidate[0],
+        CodePath::Native,
+        cg,
+        cg_names,
+        "candidate",
     );
 
     // Timing: nothing else of the judge runs meanwhile.

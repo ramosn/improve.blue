@@ -47,26 +47,48 @@
  * The sandbox (natively, `check` and `time`). The process that reads the
  * cases, the supervisor, never calls the tree's code. It keeps the cases in
  * a memfd it never maps; the buffer it read them into is MADV_DONTFORK and
- * unmapped before any fork, and it copies a case into the slot with preadv
- * (a kernel copy: no case byte passes through its registers or memory). For
- * each run it creates a fresh shared slot and two pipes and forks a child.
- * The child (parent-death signal, no core file, every descriptor closed but
- * its two pipe ends, its view of the slot read-only) starts a verify thread
- * on a judge-owned stack with the stack guard, locks its waiting main
- * thread (futex, exit_group, exit, rt_sigreturn, restart_syscall) and then
- * the verify thread: read on the token pipe, write on the answer pipe,
+ * unmapped before any child exists, and it copies a case into the slot with
+ * preadv (a kernel copy: no case byte passes through its registers or
+ * memory). It runs under a light seccomp filter of its own (no signal to
+ * another process, no ptrace, no socket, no execve, no file written,
+ * created, renamed or removed), which every child inherits.
+ *
+ * For each run it creates a fresh slot (a sealed memfd: no new writable
+ * mapping of it is possible) and two pipes and starts a child that holds
+ * nothing of the supervisor: the child (parent-death signal, no core file)
+ * keeps only the token pipe on fd 3, the answer pipe on fd 4 and the slot
+ * on fd 5, and execs the runner's own file (opened by the supervisor before
+ * anything else) with the fixed argv {"pqv-child"} and the fixed
+ * environment {"GLIBC_TUNABLES=glibc.pthread.rseq=0"} (no rseq area: the
+ * kernel writes no CPU number into the child's memory). So the child has no
+ * memory of the supervisor (no argv, environment, heap, stdio buffer, earlier
+ * child's answers or slot), and a `check` child and a `time` child are
+ * started the same way. The fresh child reads one setup byte (which entry to
+ * call), maps the slot read-only, paints its verify thread's stack, unmaps
+ * the vDSO and vvar pages, makes the time stamp counter fault (x86_64,
+ * PR_SET_TSC) and, where the CPU can, CPUID fault (ARCH_SET_CPUID); then it
+ * starts its verify thread on that stack with the stack guard, locks its
+ * waiting main thread (futex, exit_group, exit, rt_sigreturn,
+ * restart_syscall) and then the verify thread: read on fd 3, write on fd 4,
  * exit_group, exit and rt_sigreturn only (the descriptor checked by the
  * filter); any other system call, or another syscall ABI, kills the child.
  * The verify thread then writes 'L'. From there, per case i: the supervisor
  * writes case i into the slot and one token byte (i mod 8); the verify thread
  * reads it, calls the entry, writes one answer byte ((i mod 8) << 4 | answer);
  * the supervisor reads it, checks it, and only then writes case i + 1. After
- * the last case the supervisor closes the token pipe; the verify thread
- * writes its stack use (8 bytes) and exits. Supervisor and child are pinned
- * to one CPU (`time`: <cpu>; `check`: the CPU the supervisor starts on), so
- * the two strictly alternate. The supervisor reaps the child with wait4 and
- * takes ru_utime + ru_stime as the run's CPU time (`time`), and prints
- * everything itself; the child prints nothing.
+ * the last case: in `check` the supervisor writes 'S' and the verify thread
+ * writes its stack use (8 bytes) and exits; in `time` the supervisor only
+ * closes the token pipe and the verify thread exits at once (no stack scan
+ * is charged to a timed child; the guard page still enforces the limit).
+ * Either way the request comes after the tree's last call has returned.
+ * Supervisor and child are pinned to one CPU (`time`: <cpu>; `check`: the
+ * CPU the supervisor starts on), so the two strictly alternate. The run's
+ * CPU time (`time`) is the child's from 'L' to its end: ru_utime + ru_stime
+ * from wait4, less the CPU time its threads had used when 'L' arrived
+ * (the first field of /proc/<pid>/task/<tid>/schedstat, read when 'L'
+ * arrives), so the exec and the child's set-up are not counted; the wall
+ * time is from 'L' to the reap. The supervisor prints everything itself; the child
+ * prints nothing.
  *
  * Who failed: until the supervisor writes the first token the tree's code
  * cannot have run, so a child that fails before it is the runner's own
@@ -126,6 +148,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE /* MAP_ANONYMOUS */
 #define _GNU_SOURCE     /* sched_setaffinity, syscall, memfd_create, preadv, mremap */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -196,6 +219,46 @@ const char *__asan_default_options(void)
 #if !defined(SECCOMP_RET_KILL_PROCESS)
 #define SECCOMP_RET_KILL_PROCESS 0x80000000U
 #endif
+/* Kernel interfaces newer than some build hosts' headers. */
+#if !defined(CLONE_PIDFD)
+#define CLONE_PIDFD 0x00001000
+#endif
+#if !defined(SYS_pidfd_send_signal)
+#define SYS_pidfd_send_signal 424
+#endif
+#if !defined(SYS_execveat)
+#if defined(__x86_64__)
+#define SYS_execveat 322
+#else
+#define SYS_execveat 281
+#endif
+#endif
+#if !defined(AT_EMPTY_PATH)
+#define AT_EMPTY_PATH 0x1000
+#endif
+#if !defined(MFD_ALLOW_SEALING)
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#if !defined(F_ADD_SEALS)
+#define F_ADD_SEALS 1033
+#endif
+#if !defined(F_SEAL_SEAL)
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#endif
+#if !defined(F_SEAL_FUTURE_WRITE)
+#define F_SEAL_FUTURE_WRITE 0x0010
+#endif
+#if !defined(PR_SET_TSC)
+#define PR_SET_TSC 26
+#endif
+#if !defined(PR_TSC_SIGSEGV)
+#define PR_TSC_SIGSEGV 2
+#endif
+#if !defined(ARCH_SET_CPUID)
+#define ARCH_SET_CPUID 0x1012
+#endif
 
 #define PK_LEN 1312
 #define SIG_LEN 2420
@@ -218,6 +281,19 @@ const char *__asan_default_options(void)
 /* The child's driver saw the protocol broken (a failed read or write). */
 #define PROTOCOL 75
 #define MAX_CHILDREN 100
+/* The sandboxed child's fixed image: argv, environment and descriptors. */
+#define CHILD_ARGV0 "pqv-child"
+#define CHILD_ENV "GLIBC_TUNABLES=glibc.pthread.rseq=0"
+#define CHILD_TOK 3
+#define CHILD_ANS 4
+#define CHILD_SLOT 5
+#define CHILD_EXE 6
+/* The setup byte: which entry the child calls. */
+#define PATH_PORTABLE 'p'
+#define PATH_NATIVE 'n'
+#define PATH_EMPTY 'e'
+/* After the last case, `check` only: send the stack figure. */
+#define ASK_STACK 'S'
 #define STR_(x) #x
 #define STR(x) STR_(x)
 
@@ -395,26 +471,63 @@ struct slot
 };
 
 static struct slot slot;
+/* The sandbox's slot: a memfd, mapped shared by the supervisor (to fill it)
+ * and read-only by the child. */
+static int slot_fd = -1;
 
-static void slot_make(int shared)
+/* The slot at `b`: guard pages, the fields' addresses. 0, or -1. */
+static int slot_set(uint8_t *b, size_t p)
 {
-  size_t p = page_size();
-  uint8_t *b = mmap(NULL, 6 * p, PROT_READ | PROT_WRITE,
-                    (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS, -1, 0);
-  if (b == MAP_FAILED)
-  {
-    die("out of memory");
-  }
   if (mprotect(b + p, p, PROT_NONE) != 0 || mprotect(b + 3 * p, p, PROT_NONE) != 0 ||
       mprotect(b + 5 * p, p, PROT_NONE) != 0)
   {
-    die("cannot make the slot's guard pages");
+    return -1;
   }
   slot.base = b;
   slot.page = p;
   slot.c.pk = b + p - PK_LEN;
   slot.c.sig = b + 3 * p - SIG_LEN;
   slot.c.msg = b + 5 * p - MSG_LEN;
+  return 0;
+}
+
+/* The supervisor, per run: a fresh memfd slot, mapped shared, then sealed
+ * (no new writable mapping, no write(2), no size change: the child can map
+ * it only read-only, and mprotect cannot make that writable). */
+static void slot_make_memfd(void)
+{
+  size_t p = page_size();
+  uint8_t *b;
+  slot_fd = memfd_create("pqv-slot", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (slot_fd < 0 || ftruncate(slot_fd, (off_t)(6 * p)) != 0)
+  {
+    die("cannot make the slot");
+  }
+  b = mmap(NULL, 6 * p, PROT_READ | PROT_WRITE, MAP_SHARED, slot_fd, 0);
+  if (b == MAP_FAILED || slot_set(b, p) != 0)
+  {
+    die("cannot map the slot");
+  }
+  if (fcntl(slot_fd, F_ADD_SEALS,
+            F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL) != 0)
+  {
+    die("cannot seal the slot");
+  }
+}
+
+/* One process: a private slot, only the fields addressable. */
+static void slot_make_private(void)
+{
+  size_t p = page_size();
+  uint8_t *b = mmap(NULL, 6 * p, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (b == MAP_FAILED)
+  {
+    die("out of memory");
+  }
+  if (slot_set(b, p) != 0)
+  {
+    die("cannot make the slot's guard pages");
+  }
   /* Only the fields are addressable for memcheck and ASan. */
   (void)VALGRIND_MAKE_MEM_NOACCESS(b, 6 * p);
   POISON(b, 6 * p);
@@ -437,6 +550,11 @@ static void slot_free(void)
 {
   munmap(slot.base, 6 * slot.page);
   slot.base = NULL;
+  if (slot_fd >= 0)
+  {
+    close(slot_fd);
+    slot_fd = -1;
+  }
 }
 
 /* The supervisor: case i into the (shared) slot, by the kernel. */
@@ -582,6 +700,36 @@ static pqv_entry_fn entry_for(const char *path)
   }
 #endif
   return mldsa44_verify;
+}
+
+/* The setup byte a sandboxed child gets for entry `f` (the supervisor has
+ * chosen it, ISA check included). */
+static char path_code(pqv_entry_fn f)
+{
+  if (f == pqv_empty)
+  {
+    return PATH_EMPTY;
+  }
+  return f == mldsa44_verify ? PATH_PORTABLE : PATH_NATIVE;
+}
+
+/* The child: the entry of a setup byte, or NULL. No cpuid here (CPUID may
+ * fault in the child). */
+static pqv_entry_fn entry_by_code(uint8_t c)
+{
+  switch (c)
+  {
+  case PATH_PORTABLE:
+    return mldsa44_verify;
+  case PATH_EMPTY:
+    return pqv_empty;
+#if defined(PQV_NATIVE)
+  case PATH_NATIVE:
+    return PQV_NATIVE != NULL ? PQV_NATIVE : NULL;
+#endif
+  default:
+    return NULL;
+  }
 }
 
 static pqv_entry_fn pqv_entry;
@@ -791,6 +939,24 @@ static long sys_write(int fd, const void *b, size_t n)
   return syscall(SYS_write, fd, b, n);
 }
 
+/* The calling thread (and threads it starts): on x86_64 RDTSC and RDTSCP
+ * fault (PR_SET_TSC; the SIGSEGV kills the child), and CPUID faults where
+ * the CPU and kernel support CPUID faulting (best effort: ARCH_SET_CPUID
+ * fails with ENODEV elsewhere). aarch64 has neither: CNTVCT_EL0 stays
+ * readable from user space, and ID register reads are the kernel's
+ * emulation. 0, or -1. */
+static int hide_counters(void)
+{
+#if defined(__x86_64__)
+  if (prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0) != 0)
+  {
+    return -1;
+  }
+  (void)syscall(SYS_arch_prctl, ARCH_SET_CPUID, 0);
+#endif
+  return 0;
+}
+
 /* The sandboxed verify thread: the protocol (see the header comment). */
 static void *verify_sandboxed(void *arg)
 {
@@ -799,7 +965,7 @@ static void *verify_sandboxed(void *arg)
   uint64_t s;
   (void)arg;
   frame_top = (uintptr_t)&marker;
-  if (arm_guard(frame_top, (uintptr_t)thread_stack) != 0)
+  if (arm_guard(frame_top, (uintptr_t)thread_stack) != 0 || hide_counters() != 0)
   {
     _exit(CHILD_SETUP);
   }
@@ -825,9 +991,19 @@ static void *verify_sandboxed(void *arg)
     int r;
     if (g == 0)
     {
-      break;
+      /* `time`: the token pipe closed after the last case, no stack scan. */
+      _exit(0);
     }
     if (g != 1)
+    {
+      _exit(PROTOCOL);
+    }
+    if (t == ASK_STACK)
+    {
+      /* `check`, after the last case: the stack figure. */
+      break;
+    }
+    if (t > 7)
     {
       _exit(PROTOCOL);
     }
@@ -944,36 +1120,152 @@ static void close_range_or_loop(unsigned lo, unsigned hi)
   }
 }
 
-/* Every descriptor but `a` and `b`. */
-static void close_all_but(int a, int b)
-{
-  unsigned lo = (unsigned)(a < b ? a : b), hi = (unsigned)(a < b ? b : a);
-  if (lo > 0)
-  {
-    close_range_or_loop(0, lo - 1);
-  }
-  if (hi > lo + 1)
-  {
-    close_range_or_loop(lo + 1, hi - 1);
-  }
-  close_range_or_loop(hi + 1, ~0U);
-}
+static size_t read_full(int fd, void *b, size_t len);
 
-/* The child: never returns. */
-static void child(pid_t parent)
+/* The runner's own file, opened before anything else in the sandboxed
+ * modes: every child execs exactly these bytes. */
+static int exe_fd = -1;
+
+/* The forked child, before its exec: never returns. Only system calls (and
+ * thin libc wrappers of them) run here. */
+static void child_exec(pid_t parent, int tok_r, int ans_w)
 {
-  static uint32_t never;
+  static char *const argv[] = {(char *)CHILD_ARGV0, NULL};
+  static char *const envp[] = {(char *)CHILD_ENV, NULL};
   struct rlimit no_core = {0, 0};
-  pthread_t t;
-  sandboxed = 1;
+  int t, a, s, e;
   if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 || getppid() != parent ||
       setrlimit(RLIMIT_CORE, &no_core) != 0)
   {
     _exit(CHILD_SETUP);
   }
-  /* Nothing to read or print, no store: only the two pipe ends. */
-  close_all_but(tok_fd, ans_fd);
-  if (slot_fields(PROT_READ) != 0)
+  /* Above the fixed numbers first, so no dup2 below closes another. */
+  t = fcntl(tok_r, F_DUPFD, 10);
+  a = fcntl(ans_w, F_DUPFD, 10);
+  s = fcntl(slot_fd, F_DUPFD, 10);
+  e = fcntl(exe_fd, F_DUPFD, 10);
+  if (t < 0 || a < 0 || s < 0 || e < 0 || dup2(t, CHILD_TOK) != CHILD_TOK ||
+      dup2(a, CHILD_ANS) != CHILD_ANS || dup2(s, CHILD_SLOT) != CHILD_SLOT ||
+      dup2(e, CHILD_EXE) != CHILD_EXE || fcntl(CHILD_EXE, F_SETFD, FD_CLOEXEC) != 0)
+  {
+    _exit(CHILD_SETUP);
+  }
+  close_range_or_loop(0, CHILD_TOK - 1);
+  close_range_or_loop(CHILD_EXE + 1, ~0U);
+  syscall(SYS_execveat, CHILD_EXE, "", argv, envp, AT_EMPTY_PATH);
+  _exit(CHILD_SETUP);
+}
+
+/* The fresh child: unmaps the vDSO and the vvar pages (the clock data and
+ * the clock code a plain load or call could reach), after reading where they
+ * are from /proc/self/maps. From here on the child calls no libc function
+ * that uses the vDSO: only raw system calls (glibc's syscall()) and _exit.
+ * On x86_64 the signal return path is glibc's own restorer; on aarch64 it is
+ * the vDSO's, so a signal handler that returns faults again (the child's
+ * only handler, on_segv, either exits or returns into the default action:
+ * the child dies of SIGSEGV either way). 0, or -1. */
+static int unmap_vdso(void)
+{
+  static char buf[32768];
+  uintptr_t lo[8], hi[8];
+  size_t len = 0, n = 0, i;
+  char *l;
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+  {
+    return -1;
+  }
+  for (;;)
+  {
+    ssize_t g = read(fd, buf + len, sizeof buf - 1 - len);
+    if (g < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    if (g <= 0)
+    {
+      break;
+    }
+    len += (size_t)g;
+    if (len >= sizeof buf - 1)
+    {
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  buf[len] = 0;
+  for (l = buf; *l != 0;)
+  {
+    char *end = strchr(l, '\n'), *name;
+    if (end != NULL)
+    {
+      *end = 0;
+    }
+    name = strrchr(l, ' ');
+    if (name != NULL && (strcmp(name + 1, "[vdso]") == 0 || strncmp(name + 1, "[vvar", 5) == 0))
+    {
+      char *dash;
+      if (n == sizeof lo / sizeof lo[0])
+      {
+        return -1;
+      }
+      lo[n] = (uintptr_t)strtoull(l, &dash, 16);
+      if (*dash != '-')
+      {
+        return -1;
+      }
+      hi[n] = (uintptr_t)strtoull(dash + 1, NULL, 16);
+      n++;
+    }
+    if (end == NULL)
+    {
+      break;
+    }
+    l = end + 1;
+  }
+  memset(buf, 0, sizeof buf);
+  for (i = 0; i < n; i++)
+  {
+    if (hi[i] <= lo[i] || munmap((void *)lo[i], hi[i] - lo[i]) != 0)
+    {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* The sandboxed child after its exec (argv {"pqv-child"}): never returns.
+ * Any failure here is before 'L', so the supervisor counts it as its own. */
+static void child_main(void)
+{
+  static uint32_t never;
+  uint8_t code;
+  size_t p;
+  uint8_t *b;
+  pthread_t t;
+  sandboxed = 1;
+  tok_fd = CHILD_TOK;
+  ans_fd = CHILD_ANS;
+  if (read_full(CHILD_TOK, &code, 1) != 1 || (pqv_entry = entry_by_code(code)) == NULL)
+  {
+    _exit(CHILD_SETUP);
+  }
+  /* The slot: read-only (the memfd is sealed against writable mappings). */
+  p = (size_t)sysconf(_SC_PAGESIZE);
+  b = mmap(NULL, 6 * p, PROT_READ, MAP_SHARED, CHILD_SLOT, 0);
+  if (b == MAP_FAILED || slot_set(b, p) != 0 || close(CHILD_SLOT) != 0)
+  {
+    _exit(CHILD_SETUP);
+  }
+  thread_stack = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  alt_stack = mmap(NULL, ALT_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (thread_stack == MAP_FAILED || alt_stack == MAP_FAILED)
+  {
+    _exit(CHILD_SETUP);
+  }
+  memset(thread_stack, PAINT, STACK_SIZE);
+  if (unmap_vdso() != 0 || hide_counters() != 0)
   {
     _exit(CHILD_SETUP);
   }
@@ -1061,22 +1353,216 @@ enum broke
   EXTRA      /* more bytes than the protocol's */
 };
 
-/* One sandboxed run over the cases: the answers (one byte each, 0/1/2),
- * the stack use, its CPU and wall time. Every failure exits: the child's
- * after the first token with CHILD_FAILED or STACK_OVER, any other with
- * RUNNER_FAILED. */
-static void sandboxed_run(uint8_t *answers, uint64_t *stack, uint64_t *cpu_ns, uint64_t *wall_ns)
+/* The supervisor's light filter (defence in depth: no tree code is meant to
+ * run in this process, and the object checks refuse constructors, init
+ * arrays and ifuncs). Every child inherits it under its own. It kills a
+ * signal to any process but this one (kill, tgkill; the supervisor stops a
+ * child through its pidfd, which pidfd_send_signal takes), tkill, ptrace,
+ * process_vm_*, pidfd_open, pidfd_getfd, sockets, execve (the children are
+ * started with execveat), an open that could write, create or truncate a
+ * file, and every call that creates, removes, renames, links or changes
+ * the mode or owner of a file; anything else is allowed. read and write
+ * are tested first: they are the protocol's per-case calls. */
+static struct sock_filter sup[128];
+static size_t nsup;
+
+static void sup_emit(struct sock_filter f)
+{
+  if (nsup >= sizeof sup / sizeof sup[0])
+  {
+    errno = 0;
+    die("the supervisor's filter is too long");
+  }
+  sup[nsup++] = f;
+}
+
+static void sup_deny(long nr)
+{
+  sup_emit(F_JEQ((uint32_t)nr, 0, 1));
+  sup_emit(F_RET(SECCOMP_RET_KILL_PROCESS));
+}
+
+/* nr allowed when the low word of argument `arg` equals `v`, else killed. */
+static void sup_only_arg(long nr, unsigned arg, uint32_t v)
+{
+  sup_emit(F_JEQ((uint32_t)nr, 0, 4));
+  sup_emit(F_LOAD(ARG0_LO + 8 * arg));
+  sup_emit(F_JEQ(v, 1, 0));
+  sup_emit(F_RET(SECCOMP_RET_KILL_PROCESS));
+  sup_emit(F_RET(SECCOMP_RET_ALLOW));
+}
+
+/* nr allowed when argument `arg` has none of `mask`, else killed. */
+static void sup_flags_clear(long nr, unsigned arg, uint32_t mask)
+{
+  sup_emit(F_JEQ((uint32_t)nr, 0, 4));
+  sup_emit(F_LOAD(ARG0_LO + 8 * arg));
+  sup_emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, mask, 0, 1));
+  sup_emit(F_RET(SECCOMP_RET_KILL_PROCESS));
+  sup_emit(F_RET(SECCOMP_RET_ALLOW));
+}
+
+#if !defined(__O_TMPFILE)
+#define __O_TMPFILE 020000000
+#endif
+#define WRITE_OPEN (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | __O_TMPFILE)
+
+static void lock_supervisor(void)
+{
+  static const long deny[] = {
+    SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_socket, SYS_socketpair,
+    SYS_execve, SYS_tkill, SYS_unlinkat, SYS_linkat, SYS_symlinkat, SYS_mkdirat, SYS_mknodat,
+    SYS_fchmodat, SYS_fchownat, SYS_fchmod, SYS_fchown, SYS_truncate,
+#if defined(SYS_renameat)
+    SYS_renameat,
+#endif
+#if defined(SYS_renameat2)
+    SYS_renameat2,
+#endif
+#if defined(SYS_pidfd_open)
+    SYS_pidfd_open,
+#endif
+#if defined(SYS_pidfd_getfd)
+    SYS_pidfd_getfd,
+#endif
+#if defined(__x86_64__)
+    SYS_unlink, SYS_rmdir, SYS_rename, SYS_link, SYS_symlink, SYS_mkdir, SYS_mknod, SYS_chmod,
+    SYS_chown, SYS_lchown, SYS_creat,
+#endif
+  };
+  size_t i;
+  struct sock_fprog prog;
+  nsup = 0;
+  sup_emit(F_LOAD(offsetof(struct seccomp_data, arch)));
+  sup_emit(F_JEQ(PQV_AUDIT_ARCH, 1, 0));
+  sup_emit(F_RET(SECCOMP_RET_KILL_PROCESS));
+  sup_emit(F_LOAD(NR_OFF));
+#if defined(__x86_64__)
+  sup_emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1));
+  sup_emit(F_RET(SECCOMP_RET_KILL_PROCESS));
+#endif
+  sup_emit(F_JEQ(SYS_read, 1, 0));
+  sup_emit(F_JEQ(SYS_write, 0, 1));
+  sup_emit(F_RET(SECCOMP_RET_ALLOW));
+  for (i = 0; i < sizeof deny / sizeof deny[0]; i++)
+  {
+    sup_deny(deny[i]);
+  }
+  sup_only_arg(SYS_kill, 0, (uint32_t)getpid());
+  sup_only_arg(SYS_tgkill, 0, (uint32_t)getpid());
+  sup_flags_clear(SYS_openat, 2, WRITE_OPEN);
+#if defined(__x86_64__)
+  sup_flags_clear(SYS_open, 1, WRITE_OPEN);
+#endif
+  sup_emit(F_RET(SECCOMP_RET_ALLOW));
+  prog.len = (unsigned short)nsup;
+  prog.filter = sup;
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+      syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0)
+  {
+    die("cannot install the supervisor's filter");
+  }
+}
+
+/* Stops a child through its pidfd. */
+static void kill_child(int pidfd)
+{
+  (void)syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0);
+}
+
+/* A child, by clone with a pidfd (so the supervisor's filter can refuse
+ * kill of other processes): it goes straight to child_exec. */
+static pid_t spawn_child(int tok_r, int ans_w, int *pidfd)
+{
+  pid_t parent = getpid();
+  int pfd = -1;
+  long r = syscall(SYS_clone, (unsigned long)(CLONE_PIDFD | SIGCHLD), NULL, &pfd, NULL, NULL);
+  if (r < 0)
+  {
+    die("cannot start a child (clone)");
+  }
+  if (r == 0)
+  {
+    child_exec(parent, tok_r, ans_w);
+  }
+  if (pfd < 0)
+  {
+    die("no pidfd for the child");
+  }
+  *pidfd = pfd;
+  return (pid_t)r;
+}
+
+/* The CPU time the child's threads have used so far (ns), from
+ * /proc/<pid>/task/<tid>/schedstat (its first field, sum_exec_runtime), when
+ * it has exactly the two threads it has at 'L'; 0 when it cannot tell. */
+static uint64_t child_cpu(pid_t pid)
+{
+  char path[96], line[128];
+  DIR *d;
+  struct dirent *de;
+  uint64_t sum = 0;
+  int threads = 0, bad = 0;
+  snprintf(path, sizeof path, "/proc/%d/task", (int)pid);
+  d = opendir(path);
+  if (d == NULL)
+  {
+    return 0;
+  }
+  while ((de = readdir(d)) != NULL)
+  {
+    ssize_t g;
+    int fd;
+    char *end;
+    unsigned long long v;
+    if (de->d_name[0] < '0' || de->d_name[0] > '9')
+    {
+      continue;
+    }
+    snprintf(path, sizeof path, "/proc/%d/task/%.20s/schedstat", (int)pid, de->d_name);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    g = fd < 0 ? -1 : read(fd, line, sizeof line - 1);
+    if (fd >= 0)
+    {
+      close(fd);
+    }
+    if (g <= 0)
+    {
+      bad = 1;
+      break;
+    }
+    line[g] = 0;
+    v = strtoull(line, &end, 10);
+    if (end == line || *end != ' ')
+    {
+      bad = 1;
+      break;
+    }
+    sum += (uint64_t)v;
+    threads++;
+  }
+  closedir(d);
+  return bad || threads != 2 ? 0 : sum;
+}
+
+/* One sandboxed run over the cases, its child running entry `code`: the
+ * answers (one byte each, 0/1/2), the stack use (`want_stack`: `check`;
+ * else no stack figure is asked for), its CPU and wall time from 'L'. Every
+ * failure exits: the child's after the first token with CHILD_FAILED or
+ * STACK_OVER, any other with RUNNER_FAILED. */
+static void sandboxed_run(char code, int want_stack, uint8_t *answers, uint64_t *stack,
+                          uint64_t *cpu_ns, uint64_t *wall_ns)
 {
   size_t n = n_cases, i = 0;
   struct rusage ru;
-  int tok[2], ans[2], st = 0;
+  int tok[2], ans[2], st = 0, pidfd = -1;
   enum broke broke = OK;
   uint8_t b;
-  pid_t pid, parent = getpid(), w;
-  uint64_t t0;
+  pid_t pid, w;
+  uint64_t t0, at_l, total;
   char what[160];
-  slot_make(1);
-  if (pipe(tok) != 0 || pipe(ans) != 0)
+  slot_make_memfd();
+  if (pipe2(tok, O_CLOEXEC) != 0 || pipe2(ans, O_CLOEXEC) != 0)
   {
     die("cannot make a pipe");
   }
@@ -1084,40 +1570,33 @@ static void sandboxed_run(uint8_t *answers, uint64_t *stack, uint64_t *cpu_ns, u
   {
     die("cannot write stdout");
   }
-  t0 = now_ns();
-  pid = fork();
-  if (pid < 0)
-  {
-    die("cannot fork");
-  }
-  if (pid == 0)
-  {
-    tok_fd = tok[0];
-    ans_fd = ans[1];
-    child(parent);
-  }
+  pid = spawn_child(tok[0], ans[1], &pidfd);
   close(tok[0]);
   close(ans[1]);
-  /* Set-up: 'L' once the child has locked itself down. Before the first
-   * token, nothing of the tree's code can have run. */
-  if (read_full(ans[0], &b, 1) != 1 || b != 'L')
+  /* Set-up: the entry's byte; 'L' once the child has locked itself down.
+   * Before the first token, nothing of the tree's code can have run. */
+  if (write(tok[1], &code, 1) != 1 || read_full(ans[0], &b, 1) != 1 || b != 'L' ||
+      (at_l = child_cpu(pid)) == 0)
   {
-    kill(pid, SIGKILL);
+    kill_child(pidfd);
     do
     {
       w = waitpid(pid, &st, 0);
     } while (w < 0 && errno == EINTR);
     errno = 0;
-    snprintf(what, sizeof what, "the sandbox could not be set up (child %s %d)",
-             WIFSIGNALED(st) ? "signal" : "exit", WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+    snprintf(what, sizeof what,
+             "the sandbox could not be set up (child %s %d, or its CPU time unreadable)",
+             WIFSIGNALED(st) ? "signal" : "exit",
+             WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
     die(what);
   }
+  t0 = now_ns();
   for (i = 0; i < n; i++)
   {
     uint8_t t = (uint8_t)(i & 7u);
     if (slot_load_fd(i) != 0)
     {
-      kill(pid, SIGKILL);
+      kill_child(pidfd);
       die("cannot copy a case into the slot");
     }
     if (write(tok[1], &t, 1) != 1 || read_full(ans[0], &b, 1) != 1)
@@ -1132,10 +1611,18 @@ static void sandboxed_run(uint8_t *answers, uint64_t *stack, uint64_t *cpu_ns, u
     }
     answers[i] = (uint8_t)(b & 15u);
   }
+  if (broke == OK && want_stack)
+  {
+    b = ASK_STACK;
+    if (write(tok[1], &b, 1) != 1)
+    {
+      broke = NO_STACK;
+    }
+  }
   close(tok[1]);
   if (broke == OK)
   {
-    if (read_full(ans[0], stack, sizeof *stack) != sizeof *stack)
+    if (want_stack && read_full(ans[0], stack, sizeof *stack) != sizeof *stack)
     {
       broke = NO_STACK;
     }
@@ -1146,7 +1633,7 @@ static void sandboxed_run(uint8_t *answers, uint64_t *stack, uint64_t *cpu_ns, u
   }
   if (broke == MALFORMED || broke == EXTRA)
   {
-    kill(pid, SIGKILL);
+    kill_child(pidfd);
   }
   do
   {
@@ -1157,10 +1644,13 @@ static void sandboxed_run(uint8_t *answers, uint64_t *stack, uint64_t *cpu_ns, u
   {
     die("cannot wait for the child");
   }
+  close(pidfd);
   close(ans[0]);
   slot_free();
-  *cpu_ns = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000000u +
-            ((uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec) * 1000u;
+  total = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000000u +
+          ((uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec) * 1000u;
+  /* wait4's total has microsecond steps: never below 1 ns. */
+  *cpu_ns = total > at_l ? total - at_l : 1;
   if (broke == MALFORMED)
   {
     child_failed(CHILD_FAILED, i, n,
@@ -1223,11 +1713,18 @@ static void pin(int cpu)
   }
 }
 
+/* The sandboxed modes' start: the runner's own file opened first, the
+ * supervisor's filter, the cases into the memfd. */
 static void sandbox_setup(void)
 {
+  exe_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+  if (exe_fd < 0)
+  {
+    die("cannot open /proc/self/exe");
+  }
+  lock_supervisor();
   read_cases();
   store_to_memfd();
-  make_stacks();
   /* A child that is gone makes a write to its pipe fail (EPIPE) instead of
    * killing the supervisor. */
   signal(SIGPIPE, SIG_IGN);
@@ -1242,7 +1739,7 @@ static int check_plain(void)
   uint64_t stack;
   read_cases();
   store_lock();
-  slot_make(0);
+  slot_make_private();
   if (slot_fields(PROT_READ) != 0)
   {
     die("mprotect");
@@ -1291,7 +1788,7 @@ static int check_sandboxed(void)
     die("out of memory");
   }
   printf("sandbox\n");
-  sandboxed_run(answers, &stack, &cpu, &wall);
+  sandboxed_run(path_code(pqv_entry), 1, answers, &stack, &cpu, &wall);
   for (i = 0; i < n_cases; i++)
   {
     printf("%d\n", (int)answers[i]);
@@ -1321,7 +1818,7 @@ static int timing(long children, long cpu)
   for (k = 0; k < children; k++)
   {
     uint64_t cpu_ns, wall_ns, stack = 0;
-    sandboxed_run(answers, &stack, &cpu_ns, &wall_ns);
+    sandboxed_run(path_code(pqv_entry), 0, answers, &stack, &cpu_ns, &wall_ns);
     printf("run %llu %llu", (unsigned long long)cpu_ns, (unsigned long long)wall_ns);
     for (i = 0; i < n_cases; i++)
     {
@@ -1350,6 +1847,11 @@ static long number(const char *s, long lo, long hi)
 
 int main(int argc, char **argv)
 {
+  if (argc == 1 && strcmp(argv[0], CHILD_ARGV0) == 0)
+  {
+    /* A sandboxed child, exec'd by its supervisor. */
+    child_main();
+  }
   if (argc == 2 && strcmp(argv[1], "entries") == 0)
   {
 #if defined(PQV_NATIVE)

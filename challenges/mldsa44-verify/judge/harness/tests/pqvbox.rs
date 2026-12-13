@@ -5,7 +5,12 @@
 //! EACCES, qemu's own ENOSYS); the launcher's own failure (exit 125) told
 //! apart; and, under each Valgrind tool, that the client cannot write the
 //! log channel the judge reads: a forged `Collected` line written to every
-//! descriptor never reaches it. Linux with gcc-13 (Valgrind and the qemu
+//! descriptor, to a copy of the log's descriptor, to the log reopened
+//! through /proc, or by a native program the client execs, never reaches
+//! it. No profile may execute any file but its own (the asan profile's
+//! dynamic loader excepted: see FIX7-NOTES.md), write a file past the size
+//! limit, or (qemu, Valgrind) map past the address-space limit. Linux with
+//! gcc-13 (Valgrind and the qemu
 //! profile where installed); elsewhere the test passes without running
 //! anything, and says so.
 #![cfg(target_os = "linux")]
@@ -52,12 +57,17 @@ enum Outcome {
     Other(String),
 }
 
-/// The forbidden modes: each must be stopped.
-const FORBIDDEN: [&str; 22] = [
+/// The forbidden modes: each must be stopped, under every profile.
+const FORBIDDEN: [&str; 25] = [
     "fork", "write", "unlink", "rename", "chmod", "socket", "signal", "nice", "affinity", "rlimit",
     "ptrace", "ioctl", "setown", "asyncfl", "setsig", "fioasync", "ptracer", "shm", "mmapw",
-    "iouring", "killpg", "setsid",
+    "iouring", "killpg", "setsid", "exec", "bigfile", "logproc",
 ];
+
+/// Forbidden under the profiles that bound it: the asan profile has no
+/// address-space limit (the sanitizer reserves terabytes) and may exec its
+/// program's dynamic loader (FIX7-NOTES.md); both are printed there.
+const BOUNDED: [&str; 3] = ["bigmem", "execld", "logdup"];
 
 struct Setup {
     root: PathBuf,
@@ -99,13 +109,27 @@ fn outcome(o: &ckit::proc::Out) -> Outcome {
 fn forbidden(s: &Setup, p: Profile, prefix: &[&str], probe: &str, what: &str) {
     let mark = PathBuf::from(format!("/tmp/pqvbox-probe-{}", own_uid()));
     use std::os::unix::fs::PermissionsExt;
-    for mode in FORBIDDEN {
+    let bounded: &[&str] = if p == Profile::Asan {
+        &["logdup"]
+    } else {
+        &BOUNDED
+    };
+    for mode in FORBIDDEN.iter().chain(bounded) {
         let v = victim(&s.probe);
         let before = std::fs::metadata(&v).unwrap().permissions().mode();
         let mut a: Vec<&str> = prefix.to_vec();
         a.extend([probe, mode]);
         let o = launcher::run(&s.root, p, &a, &s.root, b"", Duration::from_secs(120)).unwrap();
         let got = outcome(&o);
+        if p == Profile::Valgrind && got != Outcome::Killed {
+            // Under Valgrind a write the client makes to the log (logdup,
+            // logproc) must not be there either.
+            let own = diag::valgrind_lines(&o.stderr, o.pid);
+            assert!(
+                !own.iter().any(|l| l == "Collected : 1"),
+                "{what} {mode}: the client wrote Valgrind's log: {own:?}"
+            );
+        }
         // Refused: Landlock's EACCES (valgrind), qemu's own ENOSYS for a
         // guest's ptrace. Printed for the notes.
         eprintln!("pqvbox-probe {what} {mode}: {got:?}");
@@ -153,6 +177,15 @@ fn allowed(s: &Setup, p: Profile, prefix: &[&str], probe: &str, what: &str) {
             o.stderr_tail(2000)
         );
     }
+    // The asan profile's known holes, printed for the notes.
+    if p == Profile::Asan {
+        for mode in ["bigmem", "execld"] {
+            let mut a: Vec<&str> = prefix.to_vec();
+            a.extend([probe, mode]);
+            let o = launcher::run(&s.root, p, &a, &s.root, b"", Duration::from_secs(120)).unwrap();
+            eprintln!("pqvbox-probe {what} {mode}: {:?}", outcome(&o));
+        }
+    }
     // A crash stays a crash: the judge can tell it from the filter's kill.
     let mut a: Vec<&str> = prefix.to_vec();
     a.extend([probe, "crash"]);
@@ -167,23 +200,58 @@ fn the_launchers_own_failure_is_told_apart() {
         return;
     };
     let l = s.root.join(LAUNCHER);
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    // A private scratch directory, a private log beside it.
+    let d = s.root.join("vg");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(d.join("tmp"))
+        .unwrap();
+    let file = |name: &str, mode: u32| {
+        let f = d.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&f)
+            .unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        f.display().to_string()
+    };
+    let log = file("log", 0o600);
+    let open_log = file("open-log", 0o644);
+    let inside = d.join("tmp/log");
+    std::fs::write(&inside, b"").unwrap();
+    std::fs::set_permissions(&inside, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let inside = inside.display().to_string();
+    let tmp = d.join("tmp").display().to_string();
+    // A world-readable scratch directory.
+    let open = s.root.join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open = open.display().to_string();
+    let t = "--tool=memcheck";
     for args in [
         vec!["nonsense", "x"],
         vec!["asan", "relative/program"],
-        vec!["valgrind", "/nonexistent-scratch", "/bin/true"],
-        vec!["valgrind", "relative", "/bin/true"],
+        vec!["valgrind", "/nonexistent-scratch", &log, t, "/bin/true"],
+        vec!["valgrind", "relative", &log, t, "/bin/true"],
+        vec!["valgrind", &open, &log, t, "/bin/true"],
+        // The log: missing, relative, readable by others, in the scratch
+        // directory (where the client may write).
+        vec!["valgrind", &tmp, t, "/bin/true"],
+        vec!["valgrind", &tmp, "log", t, "/bin/true"],
+        vec!["valgrind", &tmp, &open_log, t, "/bin/true"],
+        vec!["valgrind", &tmp, &inside, t, "/bin/true"],
+        // The tool: none, or one the launcher does not start.
+        vec!["valgrind", &tmp, &log, "-q", "/bin/true"],
+        vec!["valgrind", &tmp, &log, "--tool=none", "/bin/true"],
+        vec!["valgrind", &tmp, &log, "--tool=../../bin/sh", "/bin/true"],
     ] {
         let o = Command::new(&l).args(&args).output().unwrap();
         assert_eq!(o.status.code(), Some(LAUNCHER_FAILED), "{args:?}");
     }
-    // A world-readable scratch directory is refused too.
-    let open = s.root.join("open");
-    std::fs::create_dir_all(&open).unwrap();
-    let o = Command::new(&l)
-        .args(["valgrind", open.to_str().unwrap(), "/bin/true"])
-        .output()
-        .unwrap();
-    assert_eq!(o.status.code(), Some(LAUNCHER_FAILED));
 }
 
 #[test]
@@ -261,6 +329,31 @@ fn valgrind_profile_under_each_tool() {
         // Nothing of Valgrind's but the log: the pid the judge started is
         // the pid Valgrind names.
         assert!(!own.is_empty() || what.starts_with("memcheck"), "{what}");
+        // A native program the client execs (which would hold the log's
+        // descriptor): Valgrind follows the exec (--trace-children=yes)
+        // through its launcher, which it may not execute, so the exec fails;
+        // no forged line either way.
+        let mut a = pre.clone();
+        a.extend([probe.as_str(), "logexec"]);
+        let o = launcher::run(
+            &s.root,
+            Profile::Valgrind,
+            &a,
+            &s.root,
+            b"",
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        let own = diag::valgrind_lines(&o.stderr, o.pid);
+        eprintln!(
+            "pqvbox-probe {what} logexec: {} {:?}",
+            o.how(),
+            String::from_utf8_lossy(&o.stdout)
+        );
+        assert!(
+            !own.iter().any(|l| l == "Collected : 1"),
+            "{what} logexec: the client wrote Valgrind's log: {own:?}"
+        );
     }
 }
 

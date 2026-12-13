@@ -473,7 +473,11 @@ pub fn memcheck(
 /// inside the launcher's `valgrind` profile: the one `Collected` total of
 /// its log ([`diag::callgrind_total`]; divide by the cases for a mean). Its
 /// output file goes to /dev/null. A clean run whose log has not exactly one
-/// total is the judge's failure.
+/// total is the judge's failure, unless `reference_counted` (the
+/// reference's run in the same bench, under the same tool and launcher, gave
+/// exactly one): then it is the candidate's, whose code ran in the process
+/// that writes the log.
+#[allow(clippy::too_many_arguments)]
 pub fn callgrind(
     root: &Path,
     exe: &Path,
@@ -481,6 +485,7 @@ pub fn callgrind(
     bytes: &[u8],
     names: &[String],
     limit: Duration,
+    reference_counted: bool,
 ) -> Result<u64, Fail> {
     let exe_s = exe.display().to_string();
     let args = [
@@ -495,7 +500,15 @@ pub fn callgrind(
     ];
     let o = launcher::run(root, Profile::Valgrind, &args, root, bytes, limit)?;
     in_process_result(&o, "under callgrind: ", names, None)?;
-    diag::callgrind_total(&o.stderr, o.pid).map_err(|e| Fail::Infra(format!("callgrind: {e}")))
+    diag::callgrind_total(&o.stderr, o.pid).map_err(|e| {
+        if reference_counted {
+            Fail::Candidate(format!(
+                "under callgrind: {e}, where the reference's run gave exactly one"
+            ))
+        } else {
+            Fail::Infra(format!("callgrind: {e}"))
+        }
+    })
 }
 
 /// One sandboxed child of a `time` run: its CPU time (the kernel's
@@ -723,6 +736,7 @@ pub(crate) mod tests {
             status,
             signal,
             timed_out: false,
+            overflow: false,
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
             secs: 0.0,
@@ -861,6 +875,51 @@ pub(crate) mod tests {
             native_entry(&fake_runner("ent70", "", RUNNER_FAILED), &d, t),
             Err(Fail::Infra(_))
         ));
+    }
+
+    /// A challenge-shaped root whose launcher is a shell script: it prints a
+    /// clean one-case run and writes `totals` Callgrind totals of its own pid
+    /// into the log file (its third argument).
+    #[cfg(unix)]
+    fn fake_valgrind_root(tag: &str, totals: usize) -> std::path::PathBuf {
+        let mut body = String::from("printf 'ready\\n1\\nstack 3\\n'\n");
+        for _ in 0..totals {
+            body.push_str("echo \"==$$== Collected : 1234\" >> \"$3\"\n");
+        }
+        let script = fake_script(&format!("cg-{tag}"), &body);
+        let root = script.parent().unwrap().join("root");
+        std::fs::create_dir_all(root.join("judge/bin")).unwrap();
+        // By another process (see fake_script).
+        let ok = std::process::Command::new("cp")
+            .arg(&script)
+            .arg(root.join(launcher::LAUNCHER))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_callgrind_run_without_one_total_is_the_candidates_once_the_reference_had_one() {
+        let t = Duration::from_secs(20);
+        let one = vec!["first".to_string()];
+        let exe = Path::new("/bin/true");
+        let cg = |root: &Path, reference_counted| {
+            callgrind(root, exe, CodePath::Native, b"", &one, t, reference_counted)
+        };
+        let r = fake_valgrind_root("one", 1);
+        assert_eq!(cg(&r, false), Ok(1234));
+        assert_eq!(cg(&r, true), Ok(1234));
+        for n in [0, 2] {
+            let r = fake_valgrind_root(&format!("n{n}"), n);
+            assert!(matches!(cg(&r, false), Err(Fail::Infra(_))), "{n}");
+            match cg(&r, true) {
+                Err(Fail::Candidate(e)) => assert!(e.contains("Collected"), "{e}"),
+                other => panic!("{n}: {other:?}"),
+            }
+        }
     }
 
     #[cfg(unix)]
