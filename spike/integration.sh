@@ -139,6 +139,8 @@ step "bench as nobody (own copy)" $JN CB_SEED=1006 CB_PERF_BLOCKS=12 CB_PERF_MAX
 cd "$T/ws"
 echo "## judge tests on Linux"
 (cd "$C/judge" && cargo test --locked --release --no-fail-fast -- --nocapture 2>&1 | grep -E -A12 '^error|test result|FAILED|failed|panicked|skipped|pqvbox|cpuid_fault|, check\):|^test .* (FAILED|ignored)' | head -600)
+echo "## the sandbox image test, 15 more times (a flake seen once on a Neoverse-V3: the check child had one more unnamed rw-p line)"
+(cd "$C/judge" && ok=0; for i in $(seq 1 15); do cargo test --locked --release --test sandbox a_child_holds_nothing -- --nocapture > /tmp/sbx.$i 2>&1 && ok=$((ok+1)) || { echo "run $i failed"; grep -A3 "panicked" /tmp/sbx.$i | cut -c1-1500; }; done; echo "sandbox image test: $ok of 15 passed")
 [ "$built" = 0 ] || { echo "## build failed: no runs, no preflight"; exit 0; }
 [ "${FULL:-0}" = 1 ] || { echo "## FULL=0: no preflight, no exploits"; exit 0; }
 for p in "$C"/preflight/broken/*.patch "$C"/preflight/policy/*.patch; do
