@@ -23,6 +23,47 @@ step build ./build.sh 2> "$T/build.err"; built=$?; tail -40 "$T/build.err"
 echo "## setup self-test stderr tail"; tail -5 "$T/setup.err"
 chmod -R a+rX "$T"
 echo "## candidate vs reference runners (the A/A pair)"; for r in gcc gcc-16 gcc-portable; do cmp -s .bin/$r judge/bin/ref/$r && echo "$r identical" || echo "$r differ: $(cmp .bin/$r judge/bin/ref/$r | head -1); text $(objdump -d .bin/$r | md5sum | cut -c1-8) vs $(objdump -d judge/bin/ref/$r | md5sum | cut -c1-8); tree start $(nm .bin/$r | grep pqv_tree_text_begin) vs $(nm judge/bin/ref/$r | grep pqv_tree_text_begin)"; done
+if [ "${FIX7:-0}" = 1 ]; then
+  echo "## fix7: host facts"; uname -r; valgrind --version; ls /usr/libexec/valgrind | grep -E 'linux$' | tr '\n' ' '; echo
+  echo "cpuid_fault: $(grep -o -w cpuid_fault /proc/cpuinfo | head -1)"; grep -m1 -o -w -E 'constant_tsc|nonstop_tsc' /proc/cpuinfo | tr '\n' ' '; echo
+  ls /proc/self/task/*/schedstat >/dev/null 2>&1 && echo "schedstat: $(cat /proc/self/schedstat)" || echo "schedstat: none"
+  cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null | sed 's/^/ptrace_scope /'
+  F=/tmp/f7; mkdir -p $F; gcc-13 -std=c99 -O2 "$C/judge/c/pqvbox_probe.c" -o $F/probe -lpthread
+  gcc-13 -std=c99 -O2 "$PWD0/spike/fix7/pqvbox-old.c" -o $F/pqvbox-old
+  judge/bin/cases --raw verify 1 | head -c $((3764*8)) > $F/c8
+  echo "## fix7: the log probes under the OLD launcher (4ecb141): a forged line in the log the judge read?"
+  for tool in memcheck callgrind; do for m in logfd logdup logproc logexec exec; do
+    d=$(mktemp -d); $F/pqvbox-old valgrind "$d" --tool=$tool -q $F/probe $m > $F/o 2> $F/e; st=$?
+    echo "old $tool $m: exit $st out=$(tr '\n' ' ' < $F/o) forged=$(grep -c '== Collected : 1$' $F/e)"; rm -rf "$d"
+  done; done
+  $F/pqvbox-old asan $F/probe exec > $F/o 2>&1; echo "old asan exec: exit $? $(tr '\n' ' ' < $F/o | cut -c1-200)"
+  echo "## fix7: the same under the NEW launcher"
+  for tool in memcheck callgrind; do for m in ok logfd logdup logproc logexec exec execld bigfile bigmem; do
+    d=$(mktemp -d); mkdir -m 700 $d/tmp; : > $d/log; chmod 600 $d/log
+    judge/bin/pqvbox valgrind "$d/tmp" "$d/log" --tool=$tool -q $F/probe $m > $F/o 2> $F/e; st=$?
+    echo "new $tool $m: exit $st out=$(tr '\n' ' ' < $F/o) forged=$(grep -c '== Collected : 1$' $d/log) log: $(grep -v '^==[0-9]*== *$' $d/log | tail -3 | tr '\n' '|' | cut -c1-300) err: $(tail -c 200 $F/e | tr '\n' '|')"; rm -rf "$d"
+  done; done
+  for m in ok exec execld bigfile bigmem; do judge/bin/pqvbox asan $F/probe $m > $F/o 2>&1; echo "new asan $m: exit $? $(tr '\n' ' ' < $F/o | cut -c1-200)"; done
+  echo "## fix7: RLIMIT_AS ladders (smallest limit that passes)"
+  ladder() { # $1 name; rest: command (stdin from $F/c8)
+    local n=$1; shift; local ok=""
+    for a in 256 512 1024 2048 4096 8192 16384 32768 65536; do
+      if prlimit --as=$((a*1024*1024)) -- "$@" < $F/c8 > /dev/null 2>&1; then ok=$a; break; fi
+    done; echo "ladder $n: ${ok:-none} MiB"
+  }
+  ladder "ref gcc native check" judge/bin/ref/gcc native check
+  ladder "ref gcc native time 5" judge/bin/ref/gcc native time 5 0
+  ladder "valgrind memcheck (whole valgrind)" valgrind --tool=memcheck -q --error-exitcode=99 judge/bin/ref/gcc native check
+  ladder "valgrind callgrind" valgrind --tool=callgrind --callgrind-out-file=/dev/null judge/bin/ref/gcc native check
+  ladder "asan runner" judge/bin/ref/asan native check
+  [ -x judge/bin/ref/gcc-aarch64 ] && ladder "qemu aarch64" /usr/bin/qemu-aarch64-static judge/bin/ref/gcc-aarch64 native check-plain
+  for f in $(find candidate/src -name '*.c' | head -40); do ladder "gcc-13 -O2 -c $f" gcc-13 -std=c99 -O2 -Icandidate/src -Icandidate/src/mldsa_native -I"$C/judge/c/include" -c "$f" -o /tmp/f7/x.o; done 2>/dev/null | sort -k2 | tail -4
+  for f in $(find candidate/src -name '*.c' | head -40); do ladder "clang-18 -O2 -c $f" clang-18 -std=c99 -O2 -Icandidate/src -Icandidate/src/mldsa_native -I"$C/judge/c/include" -c "$f" -o /tmp/f7/x.o; done 2>/dev/null | sort -k2 | tail -2
+  ladder "gcc-13 -fsanitize=address -c runner.c" gcc-13 -std=c99 -O1 -fsanitize=address -I"$C/judge/c/include" -c "$C/judge/c/runner.c" -o /tmp/f7/r.o
+  ladder "objdump -d ref/gcc" objdump -d judge/bin/ref/gcc
+  ladder "ld (gcc-13 link of ref objects)" gcc-13 -o /tmp/f7/a.out /tmp/f7/r.o -fsanitize=address
+  echo "## fix7: largest build outputs (bytes)"; ls -lS .bin judge/bin/ref judge/bin 2>/dev/null | sort -k5 -n -r | head -5 | awk '{print $5, $9}'
+fi
 if [ "${PLACE:-0}" = 1 ]; then
   echo "## fix4: memfd exec"; sysctl vm.memfd_noexec 2>&1; gcc -O2 -o /tmp/memexec "$PWD0/spike/memexec.c" && chmod 755 /tmp/memexec
   /tmp/memexec /bin/true; echo "memexec as runner user: exit $?"
@@ -68,20 +109,24 @@ step "verify as nobody" $J CB_SEED=3 bash -c ./verifier/run
 step "bench as nobody" $J CB_SEED=1005 CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 bash -c ./bench/run
 echo "## diag: memcheck as nobody in the shared ws, under strace"
 judge/bin/cases --raw verify 1 | head -c $((3764*8)) > /tmp/c8; chmod 644 /tmp/c8
-sudo -u nobody env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp bash -c 'd=$(mktemp -d); strace -f -o /tmp/nb.st judge/bin/pqvbox valgrind "$d" --tool=memcheck --error-exitcode=99 -q judge/bin/ref/gcc portable check < /tmp/c8 > /tmp/nb.out 2> /tmp/nb.err; echo "exit $?"; ls -la "$d"; tail -c 600 /tmp/nb.err'
+sudo -u nobody env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp bash -c 'd=$(mktemp -d); mkdir -m 700 $d/tmp; : > $d/log; chmod 600 $d/log; strace -f -o /tmp/nb.st judge/bin/pqvbox valgrind "$d/tmp" "$d/log" --tool=memcheck --error-exitcode=99 -q judge/bin/ref/gcc portable check < /tmp/c8 > /tmp/nb.out 2> /tmp/nb.err; echo "exit $?"; ls -la "$d" "$d/tmp"; tail -c 600 /tmp/nb.err; tail -c 600 $d/log'
 grep -E "SIGSYS|killed|\+\+\+" /tmp/nb.st | head; tail -25 /tmp/nb.st | cut -c1-200
 id nobody; ls -la /tmp | head -20
 echo "## the whole cycle as nobody, in a copy nobody owns (cache: the runner user's, read-only)"
 sudo chmod o+rx "$HOME" "$HOME/.cargo" "$HOME/.rustup" 2>/dev/null; sudo chmod -R o+rX "$HOME/.cache/cb-pqv-judge" 2>/dev/null
+# fix7: setup.sh trusts only a cache of its own user's: a copy of the runner user's, owned by nobody.
+sudo cp -R "$HOME/.cache/cb-pqv-judge" /tmp/nbcache; sudo chown -R nobody /tmp/nbcache; sudo chmod -R go-w /tmp/nbcache
 sudo cp -R "$T/ws" "$T/wsn"; sudo chown -R nobody "$T/wsn"; cd "$T/wsn"
-JN="sudo -u nobody env -i PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp/nobodyhome RUSTUP_HOME=$HOME/.rustup CARGO_HOME=$HOME/.cargo CB_PQV_CACHE=$HOME/.cache/cb-pqv-judge"
+JN="sudo -u nobody env -i PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp/nobodyhome RUSTUP_HOME=$HOME/.rustup CARGO_HOME=$HOME/.cargo CB_PQV_CACHE=/tmp/nbcache"
+echo "## fix7: setup as nobody with the runner user's cache (expect: building privately)"
+sudo -u nobody env -i PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp/nobodyhome CB_PQV_CACHE=$HOME/.cache/cb-pqv-judge bash -c "timeout 15 ./setup.sh 2>&1 >/dev/null | grep -m1 'not this user'"
 step "setup (cached) as nobody" $JN bash -c "./setup.sh 2>/tmp/nobody-setup.err"; tail -5 /tmp/nobody-setup.err 2>/dev/null
 step "build as nobody" $JN bash -c "./build.sh 2>/dev/null | tail -c 300"
 step "verify as nobody (own copy)" $JN CB_SEED=4 bash -c ./verifier/run
 step "bench as nobody (own copy)" $JN CB_SEED=1006 CB_PERF_BLOCKS=12 CB_PERF_MAX_DISPERSION=0.02 bash -c ./bench/run
 cd "$T/ws"
 echo "## judge tests on Linux"
-(cd "$C/judge" && cargo test --locked --release --no-fail-fast -- --nocapture 2>&1 | grep -E -A12 '^error|test result|FAILED|failed|panicked|skipped|pqvbox|^test .* (FAILED|ignored)' | head -600)
+(cd "$C/judge" && cargo test --locked --release --no-fail-fast -- --nocapture 2>&1 | grep -E -A12 '^error|test result|FAILED|failed|panicked|skipped|pqvbox|cpuid_fault|, check\):|^test .* (FAILED|ignored)' | head -600)
 [ "$built" = 0 ] || { echo "## build failed: no runs, no preflight"; exit 0; }
 [ "${FULL:-0}" = 1 ] || { echo "## FULL=0: no preflight, no exploits"; exit 0; }
 for p in "$C"/preflight/broken/*.patch "$C"/preflight/policy/*.patch; do
