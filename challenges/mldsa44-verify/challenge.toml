@@ -6,7 +6,7 @@ status    = "open"          # draft | open | closed
 # No kit: cb 0.6.3 knows only rust and uplc. The C verify kit is judge/ckit/ and judge/c/
 # (judge/ckit/README.md, KIT_VERSION); nothing here depends on cb knowing it.
 # The scored native path needs x86_64 with AVX2, POPCNT, BMI1, BMI2 and ADX (every GitHub x86_64
-# runner has them) and Linux with seccomp. aarch64 is never ranked: every submission's aarch64
+# runner has them) and Linux with seccomp and Landlock ABI 3 or later (the launcher). aarch64 is never ranked: every submission's aarch64
 # native path runs under qemu-aarch64 at verify for its answers, and CI's arm job checks the
 # baseline natively.
 runner    = "ubuntu-24.04"   # pinned image: gcc-13, clang-18 (setup.sh adds valgrind, libsodium, the aarch64 cross gcc, qemu-user-static)
@@ -23,25 +23,27 @@ max_patch_bytes = 2097152
 max_tree_bytes  = 2097152
 
 [commands]
-setup  = "./setup.sh"        # builds judge/ (trusted) and the reference's runners (eight; nine on x86_64), and self-tests the emulated run
+setup  = "./setup.sh"        # builds judge/ (trusted), its launcher and the reference's runners (eight; nine on x86_64), and self-tests the launcher's profiles
 build  = "./build.sh"        # the only step that compiles submission bytes: source policy, cross-compiles, the builds, object and machine-code checks (nine outputs)
 verify = "./verifier/run"    # exit 0 + JSON {ok, detail}
 score  = "./bench/run"       # JSON {metrics: {...}}
 
 [objective]
-# CPU time on one pinned core (the kernel's account of sandboxed child processes, wait4): the
-# reference's native-path time per verify over yours, paired in the same run (SCORING.md). The
-# bar: 192 paired 12-block A/A benches on GitHub's runners (8 CPU models, 2026-12-12) gave 175
-# `pass` with a standard deviation of 13 bips and a worst of +63, and 17 `unstable` (11 of them
-# on the Xeon 6973P-C); the AMD EPYC 9V45 and 9V74 showed an A/A mean of +14 and +26 bips.
-# Accept divides two such comparisons on one machine (sd about 18 bips), and both of its runs
-# must clear the bar.
+# CPU time on one pinned core (the kernel's account of sandboxed child processes from the moment
+# each has locked itself down, wait4, net of the protocol's per-case overhead): the reference's
+# native-path time per verify over yours, paired in the same run (SCORING.md). The bar: 80
+# paired 12-block A/A benches on GitHub's runners (December 2026) gave 75 `pass` and 5
+# `unstable` (4 on AMD EPYC 9V45), the native speedup's standard deviation 12 bips and its worst
+# 54; some EPYC VMs have shown a lasting A/A offset of a few tens of bips, and the overhead
+# calibration adds 13 to 25 bips of error at a speedup of 3 on AMD and arm. Accept divides two
+# such comparisons on one machine (sd about 17 bips from the A/A spread alone), and both of its
+# runs must clear the bar.
 expr                 = "speedup"
 min_improvement_bips = 100
 
 [perf]
 blocks         = 12     # mirrored BCCB/CBBC blocks of the scored (native-path) comparison, three per layout phase (at least 8: two per phase)
-max_dispersion = 0.02   # "unstable" (infra, retried) above this within-phase spread of the block ratios (the scored comparison's, and the portable guard's when it could change the verdict); on 192 A/A benches it caught every comparison beyond ±70 bips
+max_dispersion = 0.02   # "unstable" (infra, retried) above this within-phase spread of the block ratios (the scored comparison's, and the portable guard's when it could change the verdict); on 80 A/A benches 5 were unstable, and none was beyond 54 bips
 
 # The build in CI: home, /opt, /usr/local and the workspace read-only, no network. cbuild
 # works in the system temp dir (/tmp, left writable by the sandbox) and copies each runner over

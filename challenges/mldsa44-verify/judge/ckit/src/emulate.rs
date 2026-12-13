@@ -38,8 +38,8 @@ use std::time::Duration;
 pub const EMULATED_CHECK: &str = "check-plain";
 /// The static emulator (no sysroot, no dynamic loading).
 pub const QEMU: &str = "/usr/bin/qemu-aarch64-static";
-/// Every this-many-th differential case is run emulated (about 2,000 of
-/// 10,031, every class).
+/// Every this-many-th differential case of the presented order is run
+/// emulated (2,020 of 10,096, every class).
 pub const DIFFERENTIAL_STRIDE: usize = 5;
 
 /// The emulated runner of the build in `bin` (`.bin/`), on a judge that

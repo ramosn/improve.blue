@@ -8,9 +8,10 @@
 //!   includable), at most [`MAX_FILES`], no symlinks, and
 //!   no file named [`INTERFACE_HEADER`] (it would shadow the frozen one for
 //!   `#include "pqverify.h"` from its directory);
-//! - no trigraph (`??=` and friends: C99 turns them into `#`, `\`, ...) and no
-//!   `%:` digraph (another spelling of `#`) anywhere outside comments and
-//!   literals;
+//! - no trigraph (`??=` and friends: C99 turns them into `#`, `\`, ...)
+//!   anywhere in a file, comments and literals included (they are replaced
+//!   before comments are removed), and no `%:` digraph (another spelling of
+//!   `#`) outside comments and literals;
 //! - directives only from [`DIRECTIVES`] (no `pragma`, `line`, `embed`,
 //!   `include_next`, `import`, `warning`, `ident`, `assert`, no GNU line
 //!   markers `# 33 "file"`);

@@ -12,8 +12,8 @@ cautions = [
   "The score is a ratio of CPU times on whatever x86_64 CPU the runner has: runner CPUs differ by about 1.5x in µs per verify, so µs are shown and never ranked, and a record is compared with a new candidate on one machine in one job. Some runner machines are too noisy to judge; their runs are retried, not ranked.",
   "The scored path uses AVX2, POPCNT, BMI1/2 and ADX on x86_64. No builtin's C uses AVX today (blst uses scalar assembly; libsodium's Ed25519 verify is portable C), so a record goes beyond precedent there. The portable C path must stay within 8% of the reference, and the aarch64 backend is run for its answers on every submission, not ranked.",
   "implied_cpu_units is a projection: Ed25519's intercept scaled by the candidate's CPU time over libsodium's Ed25519 verify on the same runner. It is not a costing.",
-  "The rules are stricter than speed alone needs, on purpose: assembly only in the two platform directories, only allowlisted instructions (no AVX-512, no CPU detection, no system calls), no mutable global state, at most 64 KiB of stack, clean under two compilers and the sanitizers, and constant time with three documented exemptions.",
-  "Three shortcuts no case can catch are checked by review: comparing fewer than all 32 bytes of c̃, squeezing a fixed number of SHAKE blocks, and dropping the hint decoder's count-min check. The constant-time check runs under Valgrind and sees only the paths the cases take, and review reads the assembly, for jumps into the middle of an instruction too.",
+  "The rules are stricter than speed alone needs, on purpose: assembly only in the two platform directories, only allowlisted instructions (no AVX-512, no floating-point arithmetic, no indirect jumps or calls, no CPU detection, no system calls), no mutable global state, at most 64 KiB of stack, clean under two compilers and the sanitizers, and constant time with three documented exemptions.",
+  "Three shortcuts no case can catch are checked by review: comparing four or more but fewer than all 32 bytes of c̃, squeezing a fixed number of SHAKE blocks, and dropping the hint decoder's count-min check. The constant-time check runs under Valgrind and sees only the paths the cases take, and review reads the assembly, for returns into the middle of an instruction and for reads of memory beyond the inputs too.",
   "Records are not audited: the judge checks a verify's answers on its cases and the rules, not its design. Treat a record as a fast starting point for a proper review before it goes into cardano-crypto-class.",
 ]
 
@@ -56,8 +56,8 @@ diagram_title = "ml-dsa-verify.txt"
 diagram_caption = "How an ML-DSA-44 signature is checked, and where this C sits: under the builtin a Plutus script would call."
 rules = [
   "Change only src/: portable C99, plus intrinsics and .S assembly in src/x86_64/ and src/aarch64/; the header is frozen.",
-  "Only allowlisted instructions: AVX2, BMI2 and ADX at most on x86_64, ARMv8.0 Neon on aarch64; no inline asm, pragmas or mutable globals.",
-  "Never accept a bad signature: 102 fresh cases on both code paths, five builds, the sanitizers, Valgrind, 10,031 differential cases, and your Arm code under an emulator.",
+  "Only allowlisted instructions: integer AVX2, BMI2 and ADX at most on x86_64, integer ARMv8.0 Neon on aarch64, direct branches only; no inline asm, pragmas or mutable globals.",
+  "Never accept a bad signature: 112 fresh cases on both code paths, five builds, the sanitizers, Valgrind, 10,096 differential cases, and your Arm code under an emulator.",
   "Constant time, apart from three documented exemptions; the portable path at most 8% slower than the reference's.",
   "Beat the record by 1% in CPU time, paired on the same machine, over 1,024 fresh signatures.",
   "Be honest about which AI model helped, or leave it out.",
@@ -71,15 +71,15 @@ links = [
   { label = "Round 1 (portable C, instructions): record 2.69x by cardanobikes; records also by Ennyw, Schonalf and lisicky", url = "https://github.com/Ryun1/improve.blue/tree/main/challenges/mldsa44-verify/history/v1", note = "The first round's results and landed patches, kept as they were judged: portable C99 ranked by Callgrind instructions, messages of any length." },
   { label = "cardano-crypto-class", url = "https://github.com/IntersectMBO/cardano-base/tree/master/cardano-crypto-class", note = "Where a builtin's C lives (cbits), beside libsodium's and libsecp256k1's bindings." },
 ]
-judge_note = "The judge compiles the tree with the runner's gcc-13 and clang-18, disassembles every object and the linked code against an instruction allowlist, checks every answer on both code paths in five builds, under Valgrind and, for the Arm code, under an emulator, and times the native path against the reference on one pinned core, as the CPU time of sandboxed processes that may make no system call. It is not the Plutus evaluator: the builtin, its FFI call and its cost model do not exist yet."
+judge_note = "The judge compiles the tree with the runner's gcc-13 and clang-18, disassembles every object and the linked code against an instruction allowlist, checks every answer on both code paths in five builds, under Valgrind and, for the Arm code, under an emulator, and times the native path against the reference on one pinned core, as the CPU time of sandboxed processes that see one case at a time and may make no system call but the judge's own read and write, net of that protocol's cost. It is not the Plutus evaluator: the builtin, its FFI call and its cost model do not exist yet."
 
 [scoring]
 formula = "speedup = reference time ÷ your time per verify, native path, paired in 12 mirrored blocks on one pinned core"
 explain = [
-  "Both builds are timed on the same 1,024 fresh verifications, each under its own key (768 valid signatures of 32-byte messages, 256 with one bit flipped). A run forks five fresh processes that may make no system call, each verifying every case once; its time is the least CPU time per verify the kernel accounted to one of them.",
+  "Both builds are timed on the same 1,024 fresh verifications, each under its own key (768 valid signatures of 32-byte messages, 256 altered so that they fail only at the last comparison, so every case costs a full verify). A run starts five fresh processes that see one case at a time and may make no system call but the judge's own read and write, each verifying every case once; its time is the least CPU time per verify the kernel accounted to one of them, less the protocol's per-case cost, measured in the same comparison.",
   "Reference and candidate alternate in mirrored blocks, each block at one of four code placements, so neither a noisy moment nor lucky code alignment decides; the score is the geometric mean of the 12 block ratios.",
   "µs per verify is shown but not ranked: runner CPUs differ by about 1.5x. A new record is timed against the current one on the same machine, in the same job.",
-  "Your portable C path is timed too: more than 8% slower than the reference's is rejected. Before scoring, all 102 verify cases and 10,031 differential cases must pass on both paths.",
+  "Your portable C path is timed too: more than 8% slower than the reference's is rejected. Before scoring, all 112 verify cases and 10,096 differential cases must pass on both paths.",
 ]
 
 [[checks]]
@@ -94,8 +94,13 @@ catches = "fresh keys, deterministic and hedged signing"
 
 [[checks]]
 group = "Edge values"
-cases = 5
-catches = "response values at their limits; the heaviest and lightest hints; a rounding wrap"
+cases = 7
+catches = "response values at their limits; the heaviest and lightest hints; a rounding wrap and the values at its boundaries"
+
+[[checks]]
+group = "Rare rounding and sampling"
+cases = 4
+catches = "a hint where the low part is exactly zero; keys whose matrix sampling meets a value equal to q, or two rejections close together"
 
 [[checks]]
 group = "Wrong mode, layout or key"
@@ -109,8 +114,8 @@ catches = "a response at or far over its norm bound"
 
 [[checks]]
 group = "Malformed hints and partial matches"
-cases = 8
-catches = "hint bytes out of order, repeated, with a non-zero tail or over the count limit; a challenge matching in one or two bytes"
+cases = 12
+catches = "hint bytes out of order, repeated, with a non-zero tail, decreasing or clamped counts, or over the count limit; a challenge matching in one, two or three bytes"
 
 [[checks]]
 group = "Flipped bits"

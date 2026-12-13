@@ -3,8 +3,9 @@
 One number decides: how much less CPU time your verify takes than the
 reference (mldsa-native v2.1.0 with its native backends) on one core of the
 runner, on signatures nobody has seen before. The time is what the kernel
-accounts to a sandboxed process that runs nothing but the verifies. The
-native path is ranked; the portable path is guarded.
+accounts to a sandboxed process that runs nothing but the verifies, from
+the moment it has locked itself down, less the judge's own per-case cost.
+The native path is ranked; the portable path is guarded.
 
 ## The workload
 
@@ -15,21 +16,25 @@ fresh key pair:
 - 768 valid signatures, each of a fresh 32-byte message, signed in hedged
   mode;
 - 256 invalid twins at positions drawn from the seed (a Fisher-Yates
-  shuffle): at such a position the case is a one-bit-flipped twin of that
-  case's own valid signature, which is not itself in the workload. The bit
-  is in a random one of the signature's 13 regions (`c̃`, each of the four
-  `z` polynomials, each hint polynomial's index bytes, each of the four
-  count bytes). A hint polynomial with no index bytes (no hint in it) has
-  none to flip: its index region is its count byte instead, which then has
-  two of the 13 regions.
+  shuffle): at such a position the case is a twin of that case's own valid
+  signature, which is not itself in the workload. Each twin is of one of
+  nine kinds, drawn uniformly: one bit flipped in the message, in ρ, in
+  t1, in `c̃` or in one of the four `z` polynomials (redrawn until ‖z‖∞
+  stays under the bound), or one hint index moved to a free position
+  between its neighbours, so the encoding stays well formed (a signature
+  with no hint gets a `c̃` twin instead). The judge's own FIPS 204 code
+  classifies every twin, and redraws it within its kind until it decodes,
+  passes every range check and fails only at the final comparison of `c̃`.
 
-No input repeats, so nothing a verify remembers from one call can answer
-another, and a case's position says nothing about its answer.
+So every case of the workload, valid or not, costs a full verification: an
+early reject saves nothing here (malformed encodings are tested by verify,
+not timed). No input repeats, so nothing a verify remembers from one call
+can answer another, and a case's position says nothing about its answer.
 
 The reference must answer every one of the 1,024 as expected on both of
 its paths, or the run is an infrastructure failure; then your verify must
 answer every one correctly on both paths, or it is not scored. Before that,
-it must pass verify: the 102 cases and the 10,031 differential cases of the
+it must pass verify: the 112 cases and the 10,096 differential cases of the
 same seed ([SAFETY.md](SAFETY.md)).
 
 ## The paths
@@ -54,22 +59,46 @@ one CPU: the highest-numbered in the process's `Cpus_allowed_list` (the
 first is where interrupts and stray work most often land).
 
 **One run** is one process of the judge's driver,
-`run <path> time <children> <cpu>`. The driver reads the cases, makes them
-read-only and pins itself to the CPU (`sched_setaffinity`). It never calls
-your code itself. It forks `<children>` children one after another, each a
-fresh process: K = 5 on the native path, K = 3 on the portable path. Each
-child, before the first call into your code, closes its standard streams
-and installs seccomp filters that let it make no system call but exit;
-then it calls your verify on each of the 1,024 cases exactly once, in
-order, writes the answers to a page it shares with the driver, and exits.
-The driver reaps it with `wait4` and takes `ru_utime + ru_stime`: the CPU
-time the kernel accounted to that child, start-up included. Every child's
-answers are checked against the expected ones: a wrong answer in a timed
-run is your failure (the reference's: the judge's).
+`run <path> time <children> <cpu>`. The driver's supervisor reads the
+cases into a memory file it never maps, pins itself to the CPU
+(`sched_setaffinity`) and never calls your code itself. It starts
+`<children>` children one after another, each a fresh process: K = 5 on
+the native path, K = 3 on the portable path. Each child is the runner's own
+file exec'd afresh with a fixed argument and environment, holding nothing
+of the supervisor; before the first call into your code it unmaps the vDSO,
+makes the time stamp counter fault (x86_64), and locks itself down with
+seccomp filters that let it make no system call but `read` on its token
+pipe, `write` on its answer pipe, and exit. It then writes `L`. From there
+the supervisor hands it the cases one at a time: it copies case i into the
+child's read-only slot and sends a token; the child calls your verify once
+and writes the answer; only then does case i + 1 exist. The child is pinned
+to the same CPU, so the two alternate strictly. When `L` arrives the
+supervisor reads the child's CPU clock (`clock_getcpuclockid`); after the
+last case it reaps the child with `wait4` and takes `ru_utime + ru_stime`
+less that reading: the CPU time the kernel accounted to the child from `L`
+to its end. The exec, the dynamic loader and the child's set-up are not in
+it. Every child's answers are checked against the expected ones: a wrong
+answer in a timed run is your failure (the reference's: the judge's).
+
+Each case costs the child some time that is not your verify's: the token
+read, the answer write and two context switches. The judge measures that
+cost in every comparison and takes it off both sides. Its runner has an
+`empty` path, a judge-owned function that returns 0 at once, called through
+the same protocol. Before every second block (block 0 included) and after
+the last, the comparison runs the reference's runner of layout phase 0
+(`gcc`; `gcc-portable` for the guard) on `empty` with 6 groups of K
+children (30 children on the native path, 18 on the
+portable); each group's least child per case is one estimate (the same
+estimator a timed run uses), and the overhead is the median of all the
+groups' estimates: 42 groups on the native path (7 calibration runs), 30 on
+the portable path (5). Every run value of both sides is net of it.
 
 ```text
-child time  = ru_utime + ru_stime of one child (wait4), 1,024 verifies
-run value   = min over the run's K children of (child time / 1,024)       ns per verify
+child time  = the child's CPU time from 'L' to its end (wait4's ru_utime + ru_stime,
+              less its CPU clock at 'L'), 1,024 verifies
+run value   = min over the run's K children of (child time / 1,024) - overhead   ns per verify
+overhead    = median over the comparison's calibration groups of
+              (min over a group's K children of (empty child time / 1,024))
 block k     = four runs at layout phase k mod 4, BCCB or CBBC (below),
               B the reference, C yours, the same phase on both sides
 ratio(k)    = median(B's run values in block k) / median(C's run values in block k)
@@ -85,38 +114,43 @@ number of blocks; fewer than two per phase (8) are raised to 8.
 
 The baseline scores about 1.0 by definition (an A/A comparison).
 
+A run's value is the least of its K children, not their mean: the least
+disturbed child stands for the run, and `child_spread` reports how far a
+run's children differed. Bench checks the candidate's answers on the
+workload on every runner a timed run uses (each layout phase's, and
+`gcc-portable`) before it times anything.
+
 ### Why CPU time of a child, and not a timer
 
-The first version of this judge timed each call with a clock read in the
-same process as your code, over ten passes of the same cases. A security
-review showed what that allows: the clock, the timings and the judge's own
-state shared an address space with code the static checks can miss (a jump
-into the middle of an instruction, [THREAT_MODEL.md](THREAT_MODEL.md)), and
-the inputs, the thread's stack and the process outlived each call, so a
-verify could answer repeated inputs from a cache. Now:
+A timer read in the same process as your code would share an address space
+with code the static checks can miss ([THREAT_MODEL.md](THREAT_MODEL.md)),
+and inputs that outlive a call could be answered from a cache. So:
 
 - the process that prints the times never runs your code, and the time is
   the kernel's account of the child, which nothing the child does can
   rewrite;
-- the child can make no system call but exit (no thread, no process, no
-  file, no clock), so it cannot hand work to anything whose time is not
-  counted, and is killed (SIGSYS) if it tries;
-- the inputs are read-only (a write faults), every case is called once per
-  child, every child is a fresh process, and every case has its own key, so
-  there is nothing to cache;
+- the child can make no system call but the protocol's `read` and `write`
+  on its two pipes, and exit (no thread, no process, no file, no clock),
+  so it cannot hand work to anything whose time is not counted, and is
+  killed (SIGSYS) if it tries;
+- the inputs are read-only (a write faults), only the current case is in
+  the child's memory, every case is called once per child, every child is
+  a fresh process, and every case has its own key, so there is nothing to
+  cache;
 - CPU time leaves out the time a child spends preempted by another tenant
-  of the same CPU, which an interval timer counts.
+  of the same CPU, which an interval timer counts;
+- counting from `L` leaves out the exec, the loader and the set-up, whose
+  cost differs between your binary and the reference's for reasons that
+  are not your verify's speed.
 
-Measured on the runners (2026-12-12): `wait4`'s figure exceeds the child's
-own `CLOCK_PROCESS_CPUTIME_ID` by 34 to 71 µs on a 57 ms child (0.06 to
-0.12%, Xeon 6975P-C), and by 77 to 114 µs on a 53 ms child (Neoverse-N2,
-where the tick sometimes moves about 1 ms from `ru_utime` to `ru_stime`;
-the sum is unaffected). A child that verifies nothing costs 48 to 86 µs by
-`wait4` on x86_64 and 94 to 141 µs on Neoverse-N2. Against a child's 1,024
-verifies (22 to 33 ms) that is a constant of about 0.2 to 0.4% on both
-sides of a ratio: it pulls every speedup towards 1 by that fraction, and
-changes no ranking. The minimum over a run's children keeps the least
-disturbed one; `child_spread` reports how far its children differed.
+What the child can still observe: on aarch64 the virtual counter
+`cntvct_el0` is readable at run time (the kernel offers no per-process
+trap; only the machine-code check's refusal of `mrs` stands), and on an
+x86_64 CPU without CPUID faulting `cpuid` answers (likewise refused only
+statically). A checked child and a timed child are started, fed and paced
+the same way (only after the tree's last call has returned does a checked
+child get one more request, for its stack figure), and every timed child's
+answers are checked.
 
 ### Layout phases
 
@@ -138,7 +172,9 @@ intended), and `phase_speedups` the geometric mean of each phase's blocks.
 ### Why a ratio, and not µs
 
 Runner CPUs differ. The baseline's time per verify on GitHub's runners
-(2026-12-12), native path / portable path, in µs:
+(2026-12-12), native path / portable path, in µs (gross of the per-case
+overhead; `reference_us_per_verify`, which is net of it, reads lower by
+about the overhead, `overhead_us`):
 
 | CPU model | native | portable |
 |---|---|---|
@@ -158,20 +194,28 @@ on. So `us_per_verify` is shown and never ranked.
 
 ### Noise
 
-192 benches of the baseline against itself (byte-identical runners) on 8
-CPU models, 2026-12-12: 175 ended `pass`, with a standard deviation of 13
-bips (0.13%) and a worst of +63 bips. 17 ended `unstable`: 11 of them on the
-two Intel Xeon 6973P-C VMs seen, where 11 of 12 benches were `unstable`
-(their blocks were 2 to 8% apart), the other 6 on AMD EPYC models. The
-`unstable` rule caught every comparison that strayed beyond ±70 bips; the
-worst, −210 bips, was on a 6973P-C. On the AMD EPYC 9V45 and 9V74 the A/A
-mean was about +14 and +26 bips with identical binaries: a bias of 0.1 to
-0.3% on those models (order or placement effects the phases do not
-cancel), a quarter of the bar. A busy SMT sibling (another process on the
-other hyperthread of the same core) slows a verify by 1.6 to 1.9 times; the
-judge cannot control the runner's other tenants, but both sides share the
-same moments, and a run that sees disturbance within a phase is refused as
-`unstable` (below) and run again.
+Measured on GitHub's x86_64 and arm runners with this judge (December
+2026): 80 benches of the baseline against itself (byte-identical runners)
+ended 75 `pass` and 5 `unstable` (4 of those on AMD EPYC 9V45 VMs). Over
+all 80, the native speedup's mean distance from 1 was 8 bips (0.08%), its
+standard deviation 12 bips and its largest distance 54 bips (on a Xeon
+Platinum 8573C); the portable path's largest was 64 bips. Earlier A/A
+runs showed lasting per-VM offsets
+of a few tens of bips on some AMD EPYC VMs (once +54 bips over 7 benches on
+one EPYC 9V45) that the layout phases do not cancel; their cause was not
+found. A busy SMT sibling (another process on the other hyperthread of the
+same core) slows a verify by 1.6 to 1.9 times; the judge cannot control
+the runner's other tenants, but both sides share the same moments, and a
+run that sees disturbance within a phase is refused as `unstable` (below)
+and run again.
+
+The overhead calibration adds noise of its own, which an A/A bench cannot
+show (it cancels when both sides run the same code) and which grows with
+the speedup: an error of δ in the per-case overhead moves a speedup s by
+about δ · (s − 1) / (the reference's net time per verify). Its standard
+error (`overhead_se_us`) was about 3 ns on Intel Xeon models and 21 to 27
+ns on AMD EPYC and Neoverse-N2, which at a speedup of 3 is about 3 bips on
+Intel and 13 to 25 bips on AMD and arm, per bench.
 
 ## The guard
 
@@ -211,9 +255,12 @@ builds the record's tree and scores it, in the same job on the same
 machine with the same seed, and your speedup over the record's must be at
 least 1.01, in both of its two runs. The two speedups are each against the
 reference timed in their own run, so their ratio has an A/A spread of
-about 18 bips (√2 × 13); 100 is more than five of those, and both runs
-must clear it. On the AMD EPYC models with a bias the margin is smaller:
-the worst `pass` comparison, +63 bips, was on an EPYC 9V45.
+about 17 bips (√2 × 12); 100 is more than five of those, and both runs
+must clear it. Two things make the margin smaller than that: a per-VM
+offset of a few tens of bips on some AMD EPYC VMs (above), and the overhead
+calibration's error, which grows with the speedup (13 to 25 bips at a
+speedup of 3 on AMD and arm). A claim that clears the bar by a few bips can
+miss it on `main`.
 
 ## From pull request to record
 
@@ -238,13 +285,21 @@ Checked in this order:
 - `infra_failed`: a run failed for infrastructure reasons (the reference
   disagreed with the cases or failed, a tool was missing, the CPU lacked
   the native instruction set, the sandbox could not be set up, the judge
-  or its driver failed on its own, `CB_SEED` or a `CB_PERF_*` value was
-  not a number, the guard was `unstable`), or the two runs split on the
-  bar. The patch stays on `main`, Accept tries again, and after three such
+  or its driver failed on its own before the first case was handed to
+  your code, the overhead calibration failed or measured an overhead not
+  under a run's raw time, `CB_SEED` or a `CB_PERF_*` value was not a
+  number, the guard was `unstable`), or the two runs split on the bar.
+  The patch stays on `main`, Accept tries again, and after three such
   verdicts the maintainer looks.
-- `rejected`: a run rejected the patch (it failed verify on a new seed,
-  answered a workload case wrongly, failed in a timed child, or the guard
-  said `regressed`). Its patch file is deleted from `main`, and its id
+- `rejected`: a run rejected the patch (it failed to build, failed verify
+  on a new seed, answered a workload case wrongly, failed in a timed
+  child, or the guard said `regressed`). Two kinds of failure are counted
+  here even when the judge caused them: a build failure from the judge's
+  own tools or limits (cb reads only the build's exit status), and a
+  Valgrind, emulator or sanitizer-runtime failure after the driver's
+  `ready` line ([RULES.md](RULES.md), "Limits"). If a rejection names
+  something your code cannot have done, run it again and report it. Its
+  patch file is deleted from `main`, and its id
   can't be used again.
 - `promoted`: both runs beat the record by at least 1%. It is the record.
 - `valid_not_promoted`: valid, not past the record. It stays on `main`,
@@ -254,8 +309,14 @@ Checked in this order:
 
 - `wall_speedup`: the same number as `speedup` (the key the pull-request
   comment prints; despite its name, a ratio of CPU times).
-- `timer` (`child CPU time (wait4)`), `children` (5) and
-  `portable_children` (3): how a run was timed.
+- `timer` (`child CPU time (wait4), net of the protocol's per-case
+  overhead`), `children` (5) and `portable_children` (3): how a run was
+  timed.
+- `overhead_us`, `portable_overhead_us`: the per-case overhead taken off
+  every run value of the scored and the portable comparison, µs;
+  `overhead_se_us`: the scored overhead's standard error (1.2533 × 1.4826
+  × the median absolute deviation of its groups' estimates ÷ √groups);
+  `overhead_groups`: how many groups it is the median of (42).
 - `us_per_verify`, `reference_us_per_verify`: µs of CPU time per verify on
   the native path, yours and the reference's: the median of each side's
   run values over all scored blocks. `portable_us_per_verify`,
@@ -272,8 +333,11 @@ Checked in this order:
   the runs were pinned to).
 - `instr`, `reference_instr`: Callgrind's mean instructions per verify on
   the native path, at layout phase 0, over the first `instr_cases` (256)
-  workload cases, yours and the reference's: what the first round of this
-  challenge ranked, now only for comparison.
+  workload cases (`instr_cases`), yours and the reference's: what the
+  first round of this challenge ranked, shown for comparison only. The
+  reference is counted first (its failure is the judge's); a run of yours
+  that fails or does not give exactly one total is then your failure, like
+  any other failed run of your code.
 - `native_entry`: the native symbol your tree defines, or `null`.
 - `implied_cpu_units`: Ed25519's CPU intercept, 53,384,111 units, times
   your native-path CPU time per verify (`us_per_verify`) over libsodium's

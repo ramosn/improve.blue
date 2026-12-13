@@ -36,8 +36,10 @@ Each returns 1 for a valid ML-DSA-44 signature of the 32-byte `msg`
 (FIPS 204 Algorithm 3, pure mode, empty context: M′ =
 `0x00 ‖ 0x00 ‖ msg`) and 0 for anything else. Each never reads outside
 `pk[0..1312)`, `msg[0..32)` and `sig[0..2420)`, never writes through them,
-and never fails on any input. The judge enforces the second: the inputs
-are read-only, and a write to them faults.
+and never fails on any input. The judge enforces the second and part of
+the first: the inputs are read-only, so a write to them faults, and each
+field ends where an inaccessible page begins, so a read or write even one
+byte past its end faults.
 
 - `mldsa44_verify` is **required**, and is portable C: the **portable
   path**. It must be defined, with external linkage, by the portable part
@@ -104,10 +106,20 @@ with comments removed:
   `src/aarch64/` only, `<arm_neon.h>`.
 - `#include "..."` only for a file that exists in `src/`, resolved from
   the including file's directory (no absolute path, no `..` above `src/`),
-  or for `pqverify.h`. No computed include (`#include MACRO`). A file of
-  the portable part may not include a file of either architecture
-  directory; a file of one architecture directory may include the portable
-  part's files but not the other directory's.
+  or for `pqverify.h`. Every directory a `..` steps out of must be a
+  directory of `src/`: the compiler opens `a/../b.h` through the file
+  system, so where `src/a/` does not exist it falls through to the system's
+  include directories, and the include is refused ("not a file of src/").
+  No computed include (`#include MACRO`). A file of the portable part may
+  not include a file of either architecture directory; a file of one
+  architecture directory may include the portable part's files but not the
+  other directory's.
+- The compiler's own record of what it opened is checked too: in the
+  `cc -E` output of every unit, for every build and every cross target,
+  each file a file of `src/` includes must be a file of `src/`, the frozen
+  `pqverify.h`, or one of the files the allowed headers of its part pull in
+  under that compiler and those flags ("... includes ..., which is neither a
+  file of src/ nor one of the headers its part may include").
 - Directives only: `include`, `define`, `undef`, `if`, `ifdef`, `ifndef`,
   `elif`, `else`, `endif`, `error` and the empty `#`. So no `#pragma`,
   `#line`, `#embed`, `#include_next`, `#import`, `#warning`, `#ident`,
@@ -115,8 +127,15 @@ with comments removed:
   line that starts with `#` must be one of these directives, so write
   comments as C comments; a `#` later in a line is the assembler's comment
   and is fine.
-- No trigraphs (`??=` and the rest) and no `%:` digraph, anywhere outside
-  comments and string or character literals.
+- No trigraph (`??=`, `??/` and the other seven) anywhere in a file,
+  comments and string or character literals included ("trigraph ??/"):
+  the compiler replaces them before it removes comments, so `"what??!"` or
+  a `??/` in a comment is refused. No `%:` digraph outside comments and
+  literals.
+- No `__DATE__`, `__TIME__` or `__TIMESTAMP__`, however spelt (token
+  pasting included): every build passes `-Wdate-time` under `-Werror`, in
+  C and in `.S`, so what a tree compiles to never depends on when it is
+  built.
 - No `__has_include` or `__has_include_next`: they probe files at build
   time, inside `#if`, where the check on the preprocessed output below
   cannot see them.
@@ -169,11 +188,23 @@ preprocessed output:
   `.altmacro`, `.purgem`, `.exitm` (they could assemble a directive's
   name below the preprocessor). Use C preprocessor macros instead;
 - no `.reloc`: it writes any bytes of the object at link time, where the
-  object's machine-code check cannot see them.
+  object's machine-code check cannot see them;
+- no ISA selection: `.arch`, `.arch_extension` and `.cpu` are refused (the
+  assembler's defaults are the instruction sets the rules allow; on
+  aarch64, ARMv8.0).
+
+A refused directive is reported as `<file>:<line>: .<directive>: refused in
+assembly (no file reads, no assembler text macros, no explicit
+relocations, no ISA selection; use the C preprocessor)`.
 
 What the assembly becomes is checked on the objects (below). For a `.S`
 in particular:
 
+- every byte of a code section is checked as an instruction: data there
+  (a `.byte`, `.word` or `.inst`) is refused unless it decodes to allowed
+  instructions, and every symbol in code must start an instruction (a label
+  placed after a lone prefix byte, so that the bytes decode one way with
+  symbols and another without, is refused: "Machine code", below);
 - code goes only in `.text`, `.text.unlikely`, `.text.startup` or
   `.text.exit`; any other executable section (`.text.hot`, a section of
   your own with `"ax"`) is refused;
@@ -232,32 +263,81 @@ intrinsic compiles to, so every unit's object, in every build, is
 disassembled (`objdump -d -z`, every executable section) and each
 instruction checked against the architecture's allowlist
 (`judge/ckit/src/machine.rs`). A refusal names the instruction, the unit,
-the symbol and the offset.
+the symbol and the offset, and says why, in the words quoted below.
 
-- **x86_64**: general-purpose integer instructions, SSE to SSE4.2, AVX,
-  AVX2, POPCNT, BMI1, BMI2, ADX, LZCNT and MOVBE, `ud2`, and the padding
-  forms compilers emit. Refused by name: system calls and software
-  interrupts (`syscall`, `int`, `int3`, ...), `cpuid`, `xgetbv` and every
-  extended-state or MXCSR access, timer, counter and random-number reads
-  (`rdtsc`, `rdtscp`, `rdpmc`, `rdpid`, `rdrand`, `rdseed`), segment-base
-  access, `pushf`/`popf`, privileged, I/O and cache-control instructions,
-  transactional memory, `emms`. Refused by operand or encoding: anything
-  EVEX-encoded (all of AVX-512, its ymm and xmm forms included: `zmm`,
-  `k0`-`k7`, `xmm16`-`31`, `{...}` decorations), MMX and x87, MPX and AMX
-  registers, `fs:`/`gs:` operands, the `lock` prefix, and the CET and MPX
-  prefixes (except `notrack` on a `jmp` or `call`, which Ubuntu's gcc emits
-  for switch tables). A direct branch must land on an instruction
-  boundary.
+- **x86_64**: general-purpose integer instructions (`endbr64` and `ud2`
+  included), the integer and data-movement parts of SSE to SSE4.2, AVX and
+  AVX2 (moves, shuffles, packs, blends, bitwise logic,
+  `movmskps`/`movmskpd`, and the integer arithmetic and compares), POPCNT,
+  BMI1, BMI2, ADX, LZCNT and MOVBE, and the padding forms compilers emit.
+  No floating-point arithmetic of any kind: FP adds, multiplies, compares,
+  conversions, rounding, square roots, min/max, dot products, FP horizontal
+  adds and the estimates `rcpps`, `rcpss`, `rsqrtps` and `rsqrtss` are off
+  the allowlist, in legacy and VEX forms ("not on the x86_64 allowlist
+  (general purpose, SSE to SSE4.2 and AVX, AVX2 integer and data movement,
+  POPCNT, BMI1, BMI2, ADX, LZCNT, MOVBE)").
+  - Refused by name: system calls and software interrupts (`syscall`,
+    `int`, `int3`, `iret`, ...), `cpuid`, `xgetbv` and every extended-state
+    or MXCSR access, timer, counter and random-number reads (`rdtsc`,
+    `rdtscp`, `rdpmc`, `rdpid`, `rdrand`, `rdseed`), segment-base access,
+    `pushf`/`popf`, privileged, I/O and cache-control instructions,
+    transactional memory, `emms`.
+  - Refused by operand or encoding: anything EVEX-encoded (all of AVX-512,
+    its ymm and xmm forms included: `zmm`, `k0`-`k7`, `xmm16`-`31`,
+    `{...}` decorations, an `0x62` opcode byte), MMX and x87 registers, MPX
+    and AMX registers, `fs:`/`gs:` operands, segment registers as operands
+    (`mov eax, fs`, `push fs`; an override such as `ds:0x10` or `es:[rdi]`
+    is fine), control, debug and test registers, APX (a REX2 `0xd5`
+    prefix, `r16` to `r31`), the `lock` prefix, and the CET and MPX
+    prefixes `notrack` and `bnd`.
+  - Control flow: only direct `jmp`, `j<cc>`, `call`, `jrcxz` and `loop*`
+    to a fixed target, and near `ret` (`ret imm16` included). Every
+    indirect or far jump or call (through a register or memory, `ff /2` to
+    `ff /5`, `ea`, `9a`) and every far return or `iret` is refused ("an
+    indirect or far jump or call (only direct ones, to a fixed target, and
+    `ret`)"). The compilers emit no indirect branch: every build passes
+    `-fno-jump-tables`, so a `switch` becomes compares and direct branches.
+    A `66` or `67` prefix on any jump, call or return is refused, whatever
+    objdump prints for it ("an operand- or address-size prefix (66, 67) on
+    a jump, call or return"), because Intel and AMD CPUs decode its length
+    differently. A prefix on its own (a lone `rex.W` or `66` before a label
+    or at the end of the code) is refused ("a prefix on its own").
 - **aarch64**: base A64 integer, load/store and branch instructions,
-  scalar floating point and ARMv8.0 AdvSIMD. Refused by name: `svc`, `hvc`,
-  `smc`, `mrs`/`msr` (no timer, counter or ID register reads), system,
-  cache and TLB instructions, barriers and wait hints, debug traps,
-  exclusive, acquire/release and LSE atomic accesses, the SHA3 (`eor3`,
-  `rax1`, `xar`, `bcax`), SHA512, SHA1/SHA256, AES, SM3/SM4, CRC32,
-  dot-product and RDM extensions, pointer authentication and BTI. SVE and
-  SME are refused by their registers (`z0`-`31`, `p0`-`15`, `za`).
-- Both: undecodable bytes (`(bad)`, `.inst`, a `.word` in a code section)
-  are refused.
+  `fmov` (the one floating-point instruction allowed, for moves between the
+  register files; not its half-precision forms, which are ARMv8.2's
+  FEAT_FP16), and ARMv8.0 integer AdvSIMD. No floating-point arithmetic,
+  compare, conversion or estimate, and no integer estimates (`urecpe`,
+  `ursqrte`) ("not on the aarch64 allowlist (base A64, fmov and ARMv8.0
+  integer AdvSIMD)").
+  - Refused by name: `svc`, `hvc`, `smc`, `mrs`/`msr` (no timer, counter
+    or ID register reads), system, cache and TLB instructions, barriers and
+    wait hints, debug traps, exclusive, acquire/release and LSE atomic
+    accesses, unprivileged loads and stores, the SHA3 (`eor3`, `rax1`,
+    `xar`, `bcax`), SHA512, SHA1/SHA256, AES, SM3/SM4, CRC32, dot-product
+    and RDM extensions, the 64-bit polynomial multiply (`pmull` on `.1q`),
+    pointer authentication and BTI. SVE and SME are refused by their
+    registers (`z0`-`31`, `p0`-`15`, `za`).
+  - Control flow: only direct branches (`b`, `bl`, `b.<cond>`, `cbz`,
+    `cbnz`, `tbz`, `tbnz`) and `ret` through `x30`. `br`, `blr` and `ret`
+    through any other register are refused ("an indirect branch (only
+    direct ones, to a fixed target, and `ret` through x30)").
+- Both: what objdump cannot decode, or shows as data, in a code section
+  (`(bad)`, `.inst`, `.word`, `.byte`) is refused. Data bytes it can decode
+  are checked as the instructions they decode to, like any other code. On
+  x86_64 a direct branch must land on an instruction boundary of the
+  disassembly.
+
+**The same bytes without symbols.** objdump decodes each symbol's range on
+its own, but the CPU knows no symbols: a label inside an instruction makes
+the listing show another instruction stream than the one the CPU runs. So
+the same bytes are also disassembled raw (`objdump -D -b binary`, no
+symbols), and the two listings must agree instruction for instruction
+("the code decodes differently with its symbols ... and without them"),
+every symbol of the code must start an instruction ("symbols inside an
+instruction (every symbol of the code must start one)"), and on aarch64
+the code must be aligned to 4 bytes. This is done for the linked tree
+range of every runner, every executable section of every cross-built ELF
+object, and every code section of the cross-built Windows (COFF) objects.
 
 **Twice: the objects, then the linked runner.** An object's bytes are not
 final: a relocation is filled in only by the link, and a branch to another
@@ -265,28 +345,44 @@ section shows in the object as a placeholder. So the tree's code is checked
 again as it is in every linked runner: the whole of it, between the judge's
 symbols `pqv_tree_text_begin` and `pqv_tree_text_end`, is disassembled in
 one sweep and must be exactly the size of the merged `.text`, with no gap,
-every instruction on the allowlist, and every direct branch landing on the
-start of an instruction of that sweep or on a C library function the build
-may call (`memcpy`, `memset`, `memmove`, `memcmp`, libgcc's popcount
-helpers, through their PLT entries). The same bytes are searched at every
-offset for Valgrind's client-request preamble (the instruction sequence a
-program uses to talk to memcheck or Callgrind), which no compiler emits;
-so is the code of every cross-built ELF object. Your code may not talk to
-the tools that check it.
+every instruction on the allowlist, the raw sweep agreeing with it, and
+every direct branch landing on the start of an instruction of that sweep or
+on a C library function the build may call (`memcpy`, `memset`, `memmove`,
+`memcmp`, libgcc's popcount helpers, through their PLT entries). The same
+bytes are searched at every offset for Valgrind's client-request preamble
+(the instruction sequence a program uses to talk to memcheck or
+Callgrind), which no compiler emits; so is every code section of every
+cross-built object. Your code may not talk to the tools that check it.
 
-So the tree cannot detect the CPU, read a clock or a counter, call the
-system, or use AVX-512 or the Arm SHA3 instructions (no current Plutus
-builtin's C uses them; Valgrind 3.22 cannot run the SHA3 ones, and on the
-arm runner they were slower). The driver, not the tree, decides whether the
-native path may run.
+So no instruction the check can see in the tree detects the CPU, reads a
+clock or a counter, calls the system, branches to a computed address
+(other than `ret`), or uses floating-point arithmetic, AVX-512 or the Arm
+SHA3 instructions (no current Plutus builtin's C uses them; Valgrind 3.22
+cannot run the SHA3 ones, and on the arm runner they were slower). The
+driver, not the tree, decides whether the native path may run.
 
-The check reads code linearly. An indirect jump or call (`jmp *%rax`,
-`br x9`, a `ret` to an address the code made) can still land inside
-another instruction's bytes, where a refused instruction can hide (on
-x86_64, `0f 05`, `syscall`, fits inside many longer instructions). Doing
-that is a breach of these rules whether or not the build notices; at run
-time the sandbox (below) kills a verify that reaches a system call that
-way.
+What the check cannot see:
+
+- **Plain loads.** It checks which instructions the code contains, not
+  which addresses its loads read. A load can read any memory the process
+  maps: its own code and the driver's, the C library's and the dynamic
+  loader's images, its stack, and the auxiliary vector (which holds
+  `AT_RANDOM`). At run time the sandboxed child that runs the native and
+  timed checks holds nothing of the judge's (no seed, no expected answer,
+  no other case, no vDSO: "At run time", below); the runs in one process
+  (Valgrind, the sanitizer build, the emulator) also hold their tool's
+  memory, and they do not unmap the vDSO (where the tool provides one, its
+  clock can be read without a system call). Using what such a load reads to
+  tell the checked runs from the timed ones breaks these rules ("What
+  review checks").
+- **A `ret` to a computed address.** The check reads code linearly, and
+  `ret` must stay: code can still store an address it computed as its
+  return address and `ret` to it, into the middle of another instruction's
+  bytes, where a refused instruction can hide (on x86_64, `0f 05`,
+  `syscall`, fits inside many longer instructions), or into data. Doing
+  that is a breach of these rules whether or not the build notices; at run
+  time the sandboxes (below) kill a verify that reaches a system call that
+  way.
 
 ### The objects
 
@@ -297,8 +393,9 @@ one `.text` between `pqv_tree_text_begin` and `pqv_tree_text_end`, and
 that object is checked again:
 
 - No writable data: no non-empty `.data`, `.bss` or other writable
-  allocated section (`.data.rel.ro` excepted), no thread-local data, no
-  common symbols. `static const` tables and `.rodata` in a `.S` are fine;
+  allocated section (only `.data.rel.ro` and `.data.rel.ro.<name>`
+  excepted, which the link makes read-only: below), no thread-local data,
+  no common symbols. `static const` tables and `.rodata` in a `.S` are fine;
   a mutable `static` or global is not. Verify must be reentrant: the node
   is multi-threaded, and an FFI call may run on any capability.
 - No code that runs outside the calls: no constructors or destructors
@@ -325,9 +422,11 @@ that object is checked again:
   global symbols left (`objcopy --keep-global-symbol`), so nothing in
   `src/` can stand in for a function the judge's driver calls.
 - Every runner is linked with `-z noexecstack -z separate-code
-  --error-rwx-segments --error-execstack`, and the linked runner must have
-  no segment both writable and executable and a non-executable
-  `GNU_STACK`; then its code is checked again ("Machine code").
+  --error-rwx-segments --error-execstack -z relro -z now`, and the linked
+  runner must have no segment both writable and executable, a
+  non-executable `GNU_STACK`, and every non-empty `.data.rel.ro` section
+  inside a `GNU_RELRO` segment (read-only before `main`); then its code is
+  checked again ("Machine code").
 
 ### Cross-compiles
 
@@ -350,10 +449,19 @@ each target, on either judge:
   routines' declarations there);
 - every `.S` is assembled as ELF from that target's preprocessed text and
   checked ("Assembly");
-- each C unit's ELF (Linux) object is disassembled and checked like the
-  host's: the instruction allowlist, its sections, IFUNC and unique
-  symbols, Valgrind's preamble. Mach-O and COFF objects are compiled, not
-  disassembled (GNU objdump reads only ELF here).
+- each C unit's object is disassembled and checked: an ELF (Linux) object
+  like the host's (the instruction allowlist, the raw sweep, its sections,
+  IFUNC and unique symbols, Valgrind's preamble); a COFF (Windows) object
+  through objdump's listing and the raw sweep of each code section; a
+  Mach-O (macOS) object, which GNU objdump cannot read, by the raw sweep of
+  each code section the judge finds in its section table. So in a Mach-O
+  code section any data (a constant pool, say) is checked as instructions
+  and is refused unless it decodes to allowed ones;
+- the C of every unit, as preprocessed for macOS and for Windows, must be
+  token for token the C of the Linux target of the same architecture
+  (Windows' `__attribute__((sysv_abi))` aside): code that only
+  macOS or Windows compiles is refused ("every target must compile the same
+  C as Linux").
 
 So a breach in the other architecture's directory, or in code only one
 platform compiles, refuses the build on either machine. On an x86_64 judge,
@@ -370,14 +478,18 @@ units and the host's architecture directory:
 |---|---|---|---|
 | `gcc` | gcc-13 | common | answers, the differential's native path, memcheck, stack, Callgrind, the native path's timing: the scored build |
 | `clang` | clang-18 | common | answers, from a second compiler |
-| `asan` | gcc-13 | `-std=c99 -pedantic -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fno-stack-protector -fstack-clash-protection -D_FORTIFY_SOURCE=0 -fsanitize=address,undefined -fno-sanitize-recover=all` | answers under ASan and UBSan (leak detection off) |
+| `asan` | gcc-13 | `-std=c99 -pedantic -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fno-stack-protector -fstack-clash-protection -D_FORTIFY_SOURCE=0 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-jump-tables -Wdate-time` | answers under ASan and UBSan (leak detection off) |
 | `ct` | gcc-13 | common, `-g -DPQV_CT` | the constant-time check |
 | `gcc-portable` | gcc-13 | common | the portable units alone, no architecture directory: the portable path's answers, the differential's portable path, stack, and the portable guard's timing |
 | `gcc-aarch64` | aarch64-linux-gnu-gcc-13 | common (for aarch64) | on an x86_64 judge only: the portable units and `src/aarch64/`, linked statically, whose native path verify runs under `qemu-aarch64` |
 
 Common flags: `-std=c99 -pedantic -Wall -Wextra -Werror -O2
--fno-stack-protector -fstack-clash-protection -D_FORTIFY_SOURCE=0`, and on
-x86_64 `-march=x86-64 -mtune=generic -fcf-protection=none` (baseline SSE2).
+-fno-stack-protector -fstack-clash-protection -D_FORTIFY_SOURCE=0
+-fno-jump-tables -Wdate-time`, and on x86_64 `-march=x86-64 -mtune=generic
+-fcf-protection=none` (baseline SSE2). `-fno-jump-tables` turns a dense
+`switch` into compares and direct branches (so the tree's code needs no
+indirect branch; an entry that leans on large switches may be slower for
+it); `-Wdate-time` refuses `__DATE__`, `__TIME__` and `__TIMESTAMP__`.
 The units of `src/x86_64/` get the same flags plus `-mavx2 -mpopcnt -mbmi
 -mbmi2 -madx`; the units of `src/aarch64/` get nothing more (ARMv8.0
 AdvSIMD is the aarch64 baseline). A `.S` unit goes through the same
@@ -386,6 +498,14 @@ turns stack-clash protection on by default; the flag pins it, for clang-18
 too. Every warning is an error, under both compilers. The compilers are the
 runner image's (`ubuntu-24.04`): the judge records their version lines with
 each score.
+
+The build does not depend on where the workspace is: every unit is
+compiled and preprocessed from `src/` by its path relative to `src/`, with
+`-ffile-prefix-map` mapping `src/` to `/pqv/src` and the frozen include
+directory to `/pqv/include` (so `__FILE__` and the debug information name
+fixed paths), and the same tree builds byte-identical runners in any
+directory. A workspace path that contains `=` cannot be mapped, and the
+build stops ("the path ... has an `=`").
 
 The scored `gcc` runner is linked four times, with 0, 16, 32 and 48 bytes
 of the judge's own padding code placed just before the tree's object:
@@ -402,38 +522,123 @@ the tree defines the native entry for the machine it runs on: the answers
 in every build, memcheck, the constant-time check and the stack limit. The
 portable path is judged on `gcc-portable`, where it cannot reach the
 architecture directory, and also on the combined builds. The differential
-set (10,031 cases) runs on the portable path of `gcc-portable` and the
-native path of `gcc`, whose answers must be identical and right. Bench
-ranks the native path and times the portable path, on `gcc-portable`, as a
-guard: more than 8% slower than the reference's portable path rejects the
-submission ([SCORING.md](SCORING.md)).
+set (10,096 cases) runs on the portable path of `gcc-portable` and the
+native path of `gcc`, whose answers must be identical and right. The
+scored runner's other layout phases (`gcc-16`, `gcc-32`, `gcc-48`), which
+bench times as much as `gcc`, are judged too: each must report the same
+native entry, answer the 112 verify cases right on each path, and answer
+the differential set right on the native path (on the portable path when
+there is no native entry). Every set is presented to your code in an order
+drawn from the seed, not class by class. Bench ranks the native path and
+times the portable path, on `gcc-portable`, as a guard: more than 8%
+slower than the reference's portable path rejects the submission
+([SCORING.md](SCORING.md)).
 
 Submissions are judged on x86_64. There the judge also runs `src/aarch64/`:
-the `gcc-aarch64` build's native path answers the 102 verify cases and
-every fifth differential case (2,007) under `qemu-aarch64-static`, inside
-the judge's launcher (below), and every answer must be right. That run
-checks answers only: no Valgrind, no constant-time check, no stack figure
-and no timing on aarch64. CI's arm job also runs everything natively on
-aarch64, on the baseline.
+the `gcc-aarch64` build's native path answers the 112 verify cases and
+every fifth differential case of the presented order (2,020) under
+`qemu-aarch64-static`, inside the judge's launcher (below), and every
+answer must be right. That run checks answers only: no Valgrind, no
+constant-time check, no stack figure and no timing on aarch64. CI's arm
+job also runs everything natively on aarch64, on the baseline.
 
 ### At run time
 
-Natively, every check run of the `gcc`, `gcc-portable` and `clang` builds
-and every timed run calls your code only in a child process of the driver.
-Before the first call the inputs are copied into one read-only area (each
-field 64-byte aligned, with unaddressable gaps between fields for the
-sanitizers and memcheck), and the child closes its standard streams and
-locks itself down with seccomp: the thread that calls your code may make
-exactly `exit`, `exit_group` and `rt_sigreturn`; the child's other thread,
-which only waits, `futex` and `restart_syscall` as well. Any other system
-call, or another system-call ABI, kills the child (SIGSYS). A child killed by any signal, that exits
-non-zero, writes to its inputs or leaves an answer unwritten fails your
-submission. Under Valgrind (memcheck, the constant-time check, Callgrind)
-and in the `asan` build your code runs in the driver's own process (those
-tools need system calls of their own); the emulated aarch64 run runs it
-under the launcher's system-call allowlist, which allows no new process,
-no signal to another process, no write but to standard output and error,
-no file opened for writing, no socket and no `ptrace`.
+No process the judge starts (compilers, binutils, the runners, the
+launcher) gets the judge's environment: each gets `PATH`, `LC_ALL=C` and
+`TMPDIR` only, so `CB_SEED` and the other `CB_*` variables reach no run of
+your code.
+
+**Natively** (every check of the `gcc`, `gcc-16`, `gcc-32`, `gcc-48`,
+`gcc-portable` and `clang` builds, and every timed run) your code runs only
+in a sandboxed child of the driver, one case at a time:
+
+- The driver's supervisor reads the cases, keeps them in a memory file it
+  never maps, and never calls your code. It runs under a seccomp filter of
+  its own (no signal to another process, no `ptrace`, no socket, no
+  `execve` (it starts its children with `execveat` of the runner's own
+  file), no file written, created, renamed or removed), which its children
+  inherit.
+- For each run it starts a fresh child that holds nothing of the
+  supervisor: the child keeps only the token pipe (descriptor 3), the
+  answer pipe (4) and the input slot (5, closed once it is mapped), closes
+  every other descriptor, 0 to 2 included, and execs the runner's own file
+  with the fixed argument `pqv-child` and the fixed environment
+  `GLIBC_TUNABLES=glibc.pthread.rseq=0` (no rseq area, so the kernel writes
+  no CPU number into its memory). A `check` child and a `time` child are
+  started the same way.
+- Before your code runs, the child maps the slot read-only (a sealed memory
+  file: no new writable mapping of it can be made), unmaps the vDSO and vvar
+  pages (no clock in reach of a load or a call), on x86_64 makes `rdtsc`
+  and `rdtscp` fault and, on CPUs that support CPUID faulting, `cpuid`
+  too; then it locks itself down with seccomp: the thread that calls your
+  code may make exactly `read` on descriptor 3, `write` on descriptor 4,
+  `exit`, `exit_group` and `rt_sigreturn`; the child's other thread, which
+  only waits, `futex`, `exit`, `exit_group`, `rt_sigreturn` and
+  `restart_syscall`. Any other system call, or another system-call ABI,
+  kills the child (SIGSYS).
+- Then the child writes `L`, and per case the supervisor copies the case
+  into the slot (pk, sig and msg each ending where an inaccessible page
+  begins), sends one token byte, and reads one answer byte; it writes the
+  next case only after that answer is checked. When your code runs, the
+  only case in its process is the current one.
+- After the last case a `check` child is asked for its stack figure; a
+  `time` child just exits.
+- From the first token on, a child that is killed by any signal (SIGSYS
+  named), exits non-zero, writes to its inputs, reads or writes past the
+  end of one, writes an answer byte out of order or out of range, writes
+  more bytes than the protocol's, or stops answering (the time limit) fails
+  your submission, named by the case it was on ("case <i> (<name>)").
+  Anything that goes wrong before the first token is the judge's
+  (infrastructure).
+
+What stays with your code within one child: the thread's stack keeps what
+your code left there from one case to the next (it is not scrubbed), so
+state can be carried between the cases of one child. Every case has its own
+key and no input repeats, so a cache gains nothing, and a verify that
+relies on such state is not reentrant, which the rules require ("The
+objects"). Every child is a fresh process: nothing carries from one child
+to the next. On aarch64 the virtual counter `cntvct_el0` stays readable at
+run time (the kernel offers no per-process trap), and on an x86_64 CPU
+without CPUID faulting `cpuid` still answers: in both cases only the
+machine-code check's refusal of the instruction stands.
+
+**In one process, inside the judge's launcher** (`judge/c/pqvbox.c`):
+under Valgrind (memcheck, the constant-time check, Callgrind), in the
+`asan` build, and in the emulated aarch64 run, your code runs in the
+driver's own process, because those tools make system calls of their own.
+There the cases are kept one per page-aligned stride, inaccessible and
+unaddressable for memcheck and ASan except while the judge copies one into
+the slot, so touching another case faults ("touched another case's
+input"), as does a write to the inputs or an access past a field's end.
+The driver prints `ready` before the first call and writes each answer
+right after its call, so after `ready` every failure is yours, an exit 70
+(the driver's own failure code) included. The launcher runs each tool
+with a fixed environment and, in every profile:
+
+- no new process (threads only), no signal to another process, no
+  `ptrace`, no socket, no change to any process's scheduling or priority or
+  to another's resource limits, no `prctl`, and no `ioctl` but `TCGETS`
+  (seccomp; a refused call kills the process with SIGSYS);
+- no file created, written, truncated, renamed, removed or chmod-ed, except
+  that Valgrind may create, write and remove regular files beneath a fresh
+  private directory the judge makes for the run (and never reads), and
+  write `/dev/null`; in the emulated run writes go only to standard output
+  and error (seccomp and Landlock);
+- no file executed but the profile's own (Landlock): the emulator, or
+  Valgrind's tool, or the sanitizer build's runner and its dynamic loader;
+- no core file, at most 1,024 descriptors, files of at most 64 MiB, and,
+  under the emulator and Valgrind, 8 GiB of address space (the sanitizer
+  runtime reserves terabytes of address space, so the `asan` build has no
+  address-space limit).
+
+Under Valgrind, the tool's log is a file the judge made outside that
+private directory, on a descriptor in Valgrind's own reserve: your code
+cannot write it, copy its descriptor out of the reserve, reopen it, or
+exec anything to reach it, so it cannot forge a memcheck verdict or a
+Callgrind total. In the `asan` build the dynamic loader must stay
+executable, so code there could run the loader on another readable
+program; that program runs under the same filter and Landlock rules.
 
 The driver checks the CPU before it runs the native path: on x86_64 it
 needs AVX2 (with the operating system saving the YMM state), POPCNT, BMI1,
@@ -447,8 +652,9 @@ infrastructure failure. Nothing is checked on aarch64.
 ### Stack
 
 At most 64 KiB (65,536 bytes), measured and enforced on the gcc builds
-(`gcc` on each path, `gcc-portable` on the portable path; the guard below
-also holds in the emulated `gcc-aarch64` run, where no figure is taken).
+(`gcc`, `gcc-16`, `gcc-32` and `gcc-48` on each path, `gcc-portable` on the
+portable path; the guard below also holds in the emulated `gcc-aarch64`
+run, where no figure is taken).
 The driver runs every verify case on one thread
 whose 1 MiB stack is painted with a pattern; the deepest byte that changed,
 measured from the calling frame, is the figure reported, and must be within
@@ -520,6 +726,27 @@ reads each one ("What review checks").
 - Each run of a runner takes at most 120 s natively (a timed run's five
   children included) and 900 s under Valgrind or the emulator; each
   compiler or tool step of the build at most 180 s.
+- Every compiler and tool of the build runs with a fixed environment
+  (`PATH`, `LC_ALL=C`, `TMPDIR`), at most 4 GiB of address space, files of
+  at most 256 MiB, and at most 256 MiB of output on each of standard
+  output and error. A tool that needs more (a source file so large that
+  the compiler needs more than 4 GiB, say) fails, and the build fails with
+  it. The baseline's largest compile and `objdump` stay under 256 MiB, and
+  the whole build fits in 4 GiB.
+- The runners run with files of at most 256 MiB and the same output cap,
+  and no address-space limit; inside the launcher, the limits of "At run
+  time" above.
+- Two kinds of failure count against a submission even when the judge
+  caused them. Any build failure is recorded as a refusal of the patch (cb
+  reads only the build's exit status), including one caused by the judge's
+  own tools or limits (a compiler that crashed or ran out of its 4 GiB, a
+  step that met its 180 s). And in the runs in one process, a failure after
+  the driver's `ready` line (Valgrind, the emulator or the sanitizer
+  runtime failing on its own) is counted as the candidate's. If a refusal
+  names something your code cannot have done, run it again (`cb score`
+  locally; on a pull request, close and reopen it, which counts as a
+  Submission run) and report it ([SECURITY.md](../../SECURITY.md) for
+  anything that could change a verdict).
 - The portable-path guard rejects a candidate whose portable path is more
   than 8% slower than the reference's portable path in CPU time, that is
   `portable_speedup` under 1 / 1.08 (about 0.926)
@@ -532,25 +759,27 @@ not a valid record ([THREAT_MODEL.md](THREAT_MODEL.md)):
 
 - every `PQV_DECLASSIFY` is one of the three exemptions, documented where it
   is used, and declassifies no more than it needs;
-- the final comparison covers all 32 bytes of `c̃` (one- and two-byte
-  prefixes are trapped every run; longer ones cannot be);
+- the final comparison covers all 32 bytes of `c̃` (one-, two- and
+  three-byte prefixes are trapped every run; a compare of 4 to 31 bytes is
+  not: no case can afford to trap it);
 - ExpandA and SampleInBall squeeze as long as FIPS 204 says, not a fixed
   number of blocks;
 - the hint decoder keeps every check of HintBitUnpack (order, count bounds,
   zero tail);
 - the assembly: no data-dependent branch or index the cases happened to
-  miss, no computed jump into the middle of an instruction or into data
-  (the machine check reads the code linearly), the calling convention kept
-  on every target the cross-compiles build for;
+  miss, no `ret` to a computed address (into the middle of an instruction
+  or into data: the machine check reads the code linearly), the calling
+  convention kept on every target the cross-compiles build for;
+- no use of what a plain load can read beyond the inputs (the auxiliary
+  vector, the runner's or the C library's memory, and in the runs in one
+  process the tools' memory or the vDSO) to tell the checked runs from the
+  timed ones (the item below);
 - the same behaviour under Valgrind as on the hardware: no code that tells
   the two apart (by addresses, by an instruction's behaviour, by anything
   else) to take another path under the checks. The constant-time check
   runs under memcheck, so such code would pass it and still branch on the
   data in the timed runs; the judge cannot see this, so it is a review
   item and a breach of these rules;
-- no off-allowlist instruction in code that only macOS or Windows compiles:
-  their C objects are not disassembled, and an intrinsic that needs no
-  instruction-set flag (`__rdtsc`, say) would pass there;
 - no undefined behaviour the sanitizers happened to miss, and nothing in
   the portable part that only works on x86_64.
 

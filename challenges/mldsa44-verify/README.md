@@ -110,56 +110,75 @@ Licences: [NOTICE](NOTICE).
 
 ## How a submission is judged
 
-`setup.sh` builds the judge (`judge/`, Rust; on x86_64 also the launcher
-`judge/bin/emubox`) and the reference's runners (eight; nine on x86_64),
-and on x86_64 runs the reference's aarch64 build under the launcher as a
-self-test. Then, for each submission:
+`setup.sh` builds the judge (`judge/`, Rust, plus the launcher
+`judge/bin/pqvbox` and the Ed25519 timer, with gcc-13) and the reference's
+runners (eight; nine on x86_64), then, every run, the launcher's
+self-test: the reference's first 8 verify cases under each profile (the
+sanitizer build, memcheck, the constant-time check, Callgrind, and on
+x86_64 the emulated aarch64 build), ending with "the launcher's self-test
+passed" and the kernel's Landlock ABI. Then, for each submission:
 
 1. **Build** (`build.sh`, the only step that compiles submission bytes;
    sandboxed in CI). The source policy; the cross-compiles of the
    architecture directories (clang-18, objects only: x86_64 for Linux,
    macOS and Windows, aarch64 for Linux and macOS), with each target's
-   preprocessed scan, every `.S` assembled as ELF from each target's view
-   and machine-checked, and the Linux objects disassembled and checked;
+   preprocessed scan and the check that macOS and Windows compile the same
+   C as Linux, every `.S` assembled as ELF from each target's view and
+   machine-checked, and every object's code checked (ELF and COFF by
+   objdump's listing and a symbol-free decode, Mach-O by the symbol-free
+   decode alone);
    then four builds of `src/` with the judge's driver `judge/c/runner.c`:
    `gcc` (scored), `clang`, `asan` (ASan and UBSan), `ct` (the
    constant-time build), each compiling the portable units and the host's
    architecture directory. The `gcc`, `asan` and `ct` builds must
-   preprocess `src/` to the same tokens. Every unit's object is
-   disassembled and checked against the instruction allowlist and for its
+   preprocess `src/` to the same tokens, and every unit's preprocessed
+   output may name only the files of `src/`, `pqverify.h` and the headers
+   its part may include. Every build has `-fno-jump-tables -Wdate-time`,
+   and compiles each unit by its path relative to `src/` with the source
+   directories mapped to fixed names, so a tree builds the same bytes in
+   any directory. Every unit's object is disassembled (with and without its
+   symbols) and checked against the instruction allowlist and for its
    sections; the portable part must link alone; the tree is linked into
    one object whose code is one `.text`, checked for writable data,
    outside calls and code that runs before `main`, and left exporting only
-   the entry symbols; every linked runner is checked again (its segments,
-   and the tree's code as linked). The scored runner is linked at four
+   the entry symbols; every linked runner (with `-z relro -z now`) is
+   checked again (its segments, `.data.rel.ro` inside `GNU_RELRO`, and the
+   tree's code as linked). The scored runner is linked at four
    code-layout phases, and the build checks that the tree's code moved by
    each. Then `gcc-portable` (the portable part alone, scored flags) and,
    on x86_64, `gcc-aarch64` (the aarch64 build, static). Output: nine
    files, `.bin/{gcc,clang,asan,ct,gcc-16,gcc-32,gcc-48,gcc-portable,gcc-aarch64}`
    (the last empty on an aarch64 judge), the native entry, and the list of
    `PQV_DECLASSIFY` uses.
-2. **Verify** (`verifier/run`). 102 cases and 10,031 differential cases
-   from the seed ([SAFETY.md](SAFETY.md)). The frozen reference must give
-   every expected answer on both of its paths first (else an
-   infrastructure failure). Then the candidate, in order: every build must
-   agree on whether the native entry exists; `gcc-portable` on the
-   portable path and `gcc` on each path; the differential on the portable
-   path of `gcc-portable` and the native path of `gcc` (identical and
-   right); the clang build, the ASan and UBSan build, memcheck on the gcc
-   build, and the constant-time check (the `ct` build under memcheck with
-   every input byte undefined), each on each path; the stack limit
-   (64 KiB) on each path; on x86_64, the aarch64 native path under
-   `qemu-aarch64-static` inside the launcher, on the 102 cases and every
-   fifth differential case. The first failure is the verdict. Output:
-   `{"ok": …, "detail": …}`.
+2. **Verify** (`verifier/run`). 112 cases and 10,096 differential cases
+   from the seed ([SAFETY.md](SAFETY.md)), each set presented in an order
+   drawn from the seed (`CB_SEED`; unset, seed 1, with a note on stderr).
+   The frozen reference must give every expected answer on both of its
+   paths first (else an infrastructure failure). Then the candidate, in
+   order: every build (`gcc`, `clang`, `asan`, `ct`) must agree on whether
+   the native entry exists; `gcc-portable` on the portable path and `gcc`
+   on each path; the differential on the portable path of `gcc-portable`
+   and the native path of `gcc` (identical and right); each of `gcc-16`,
+   `gcc-32` and `gcc-48`: the same native entry, the 112 cases on each
+   path, the differential on the native path; the clang build, the ASan
+   and UBSan build, memcheck on the gcc build, and the constant-time check
+   (the `ct` build under memcheck with every input byte undefined), each
+   on each path; the stack limit (64 KiB) on each path; on x86_64, the
+   aarch64 native path under `qemu-aarch64-static` inside the launcher, on
+   the 112 cases and every fifth differential case (2,020). The first
+   failure is the verdict. Output: `{"ok": …, "detail": …}`, the detail
+   ending with the `PQV_DECLASSIFY` list.
 3. **Score** (`bench/run`). 1,024 cases from the seed, each under its own
-   key (768 valid, 256 one-bit twins at seeded positions); the reference
-   must answer all as expected on both paths (else an infrastructure
-   failure), then the candidate must. Callgrind counts the native path's
-   instructions on the first 256 (reported). Then, on one pinned CPU, the
-   reference and the candidate are timed in 12 mirrored blocks on the
-   native path, three at each of four code-layout phases, each run the
-   least CPU time per verify of five fresh sandboxed processes: `speedup`
+   key (768 valid, 256 twins at seeded positions, each failing only at the
+   final comparison of `c̃`); the reference must answer all as expected on
+   both paths (else an infrastructure failure), then the candidate must, on
+   every runner a timed run uses. Callgrind counts the native path's
+   instructions on the first 256, the reference first (reported). Then, on
+   one pinned CPU, the reference and the candidate are timed in 12
+   mirrored blocks on the native path, three at each of four code-layout
+   phases, each run the least CPU time per verify of five fresh sandboxed
+   processes, net of the protocol's per-case overhead (measured on the
+   `empty` path before every second block and after the last): `speedup`
    is the geometric mean of the blocks' time ratios. The portable path is
    timed on `gcc-portable` in 8 blocks as a guard. Output:
    `{"metrics": {…}}` ([SCORING.md](SCORING.md)).
@@ -173,39 +192,65 @@ seed's cases as JSON lines: `cases verify 7`, `cases workload 7`,
 ### The driver
 
 `judge/c/runner.c` reads cases from stdin (per case `pk[1312] ‖ sig[2420]
-‖ msg[32]`, 3,764 bytes, no length prefix) and copies them into one
-read-only area, each field 64-byte aligned with an unaddressable gap after
-it. Its first argument picks the path: `portable` calls `mldsa44_verify`;
-`native` calls the host's `mldsa44_verify_<arch>` (a weak reference) when
-the object defines it and the CPU has its instruction set (x86_64: AVX2
-with YMM state, POPCNT, BMI1, BMI2 and ADX, by `cpuid` and `xgetbv`; ADX
-not required under Valgrind, whose CPUID does not advertise it; nothing on
-aarch64), and the portable entry when the object has none. `run entries`
-prints the native entry. `run <path> check` prints `sandbox`, then one
-answer per line and `stack <bytes>`: natively the process that reads the
-cases and prints never calls the tree; it forks a child that calls the
-verify on each case on one thread with a painted 1 MiB stack, after
-locking itself with seccomp to `exit`, `exit_group` and `rt_sigreturn`.
-Under Valgrind and in the `asan` build it runs the calls in its own
-process and prints `ready` instead, as `run <path> check-plain` always
-does (the emulated run only). In the `gcc` builds the stack below the
-64 KiB limit is a guard, and reaching it exits 3 ("stack over 65536
-bytes"). `run <path> time <children> <cpu>` pins itself to `<cpu>`, forks
-`<children>` such children one after another, each calling every case
-once, and prints per child `run <cpu_ns> <wall_ns> <answers>`, the CPU
-time from `wait4`. The driver's own failures (memory, stdin, stdout,
-pinning, fork, a sandbox it cannot set up, a CPU without the native
-instruction set) exit 70, an infrastructure failure; a child that fails
-after the sandbox is up (a signal, SIGSYS included, a non-zero exit, a
-write to the inputs, an answer unwritten) exits 4, the candidate's. Every
-call goes through `pqv_measured`, the frame Callgrind measures, on both
-paths. In the `ct` build it marks the inputs undefined for memcheck before
-each call and the result defined after it.
+‖ msg[32]`, 3,764 bytes, no length prefix) into a store, and calls the
+entry with one case at a time in a read-only slot: pk, sig and msg each
+ending where an inaccessible page begins. Its first argument picks the
+path: `portable` calls `mldsa44_verify`; `native` calls the host's
+`mldsa44_verify_<arch>` (a weak reference) when the object defines it and
+the CPU has its instruction set (x86_64: AVX2 with YMM state, POPCNT, BMI1,
+BMI2 and ADX, by `cpuid` and `xgetbv`; ADX not required under Valgrind,
+whose CPUID does not advertise it; nothing on aarch64), and the portable
+entry when the object has none; `empty` calls a judge-owned function that
+returns 0 at once (bench's calibration). `run entries` prints the native
+entry.
 
-`judge/c/emubox.c` is the launcher of the emulated aarch64 run: it closes
-every descriptor above 2, sets a core limit of 0, installs a seccomp
-allowlist and runs `qemu-aarch64-static` with an empty environment
-([judge/ckit/README.md](judge/ckit/README.md) lists the allowlist).
+`run <path> check` prints `sandbox`, then one answer per line and
+`stack <bytes>`. Natively the process that reads the cases and prints (the
+supervisor) never calls the tree: it keeps the cases in a memory file it
+never maps, runs under a seccomp filter of its own, and starts one child
+(`clone`, then `execveat` of the runner's own file with the argument
+`pqv-child`, only fds 3 to 5 and `GLIBC_TUNABLES=glibc.pthread.rseq=0`).
+The child maps a fresh sealed slot read-only, paints a 1 MiB thread stack,
+unmaps the vDSO, makes `rdtsc` fault, locks itself with seccomp to `read`
+on its token pipe, `write` on its answer pipe and exit, and writes `L`;
+then the supervisor copies case i into the slot, sends a token, reads one
+answer byte, and only then writes case i + 1. After the last case it asks
+the child for its stack figure. Under Valgrind and in the `asan` build the
+calls run in the driver's own process, one case at a time from a store
+whose other cases are inaccessible, and it prints `ready` instead, as
+`run <path> check-plain` always does (the emulated run only). In the `gcc`
+builds the stack below the 64 KiB limit is a guard, and reaching it exits
+3 ("stack over 65536 bytes"). `run <path> time <children> <cpu>` (never
+under Valgrind) pins the supervisor and its children to `<cpu>`, starts
+`<children>` such children one after another, each calling every case
+once, and prints per child `run <cpu_ns> <wall_ns> <answers>`: `cpu_ns` is
+the child's CPU time from `wait4` less its CPU clock when it wrote `L`,
+`wall_ns` the wall time from `L` to its reaping. The driver's own failures
+(memory, stdin, stdout, pinning, the sandbox it cannot set up, a CPU
+without the native instruction set, anything before the first token)
+exit 70, an infrastructure failure; a child that fails from the first
+token on (a signal, SIGSYS included, a non-zero exit, a write to the
+inputs, an access past one, a malformed, out-of-order or extra byte, an
+answer unwritten) exits 4 (3 over the stack limit), the candidate's, and
+the driver names the case. In one process the driver exits 72 on a write
+to the inputs, 73 on an access past a field and 74 on an access to
+another case. Every call goes through `pqv_measured`, the frame Callgrind
+measures, on both paths. In the `ct` build it marks the inputs undefined
+for memcheck before each call and the result defined after it.
+
+`judge/c/pqvbox.c` is the launcher of every run of tree code outside that
+sandbox: `pqvbox qemu <guest> [args]` (x86_64 hosts: the emulated aarch64
+run under `/usr/bin/qemu-aarch64-static`), `pqvbox valgrind <scratch>
+<log> [options] <program> [args]` (Valgrind's tool binary from
+`/usr/libexec/valgrind/`, its log on a descriptor in Valgrind's reserve),
+`pqvbox asan <program> [args]` and `pqvbox landlock` (prints the kernel's
+Landlock ABI). Each profile sets `PR_SET_NO_NEW_PRIVS`, closes every
+descriptor but 0 to 2 (and the log), sets hard limits (no core, 1,024
+descriptors, 64 MiB files, 8 GiB of address space for qemu and Valgrind),
+installs a Landlock domain (ABI 3 or later, else exit 125) and a seccomp
+allowlist, and execs the tool with a fixed environment. Its own failure
+exits 125, the judge's ([judge/ckit/README.md](judge/ckit/README.md)
+lists the allowlists).
 
 ## The kit
 
@@ -215,8 +260,8 @@ the sibling challenges (`slhdsa128s-verify`, `shrincs-verify`,
 toolchain pins and flags, cross-compiles, the machine-code allowlist,
 object, section, segment and linked-code checks, the emulated run, the
 driver protocol, memcheck, ctgrind, Callgrind and the paired CPU-time
-comparison) and `judge/c/` (the sandboxed driver, the emulator's launcher
-and the interface header). It is in this repository, not in `cb`: cb 0.6.3
+comparison) and `judge/c/` (the sandboxed driver, the launcher and the
+interface header). It is in this repository, not in `cb`: cb 0.6.3
 knows only the `rust` and `uplc` kits, so `challenge.toml` names no kit.
 [judge/ckit/README.md](judge/ckit/README.md) says what a challenge
 supplies; `KIT_VERSION` records the version.
@@ -237,15 +282,16 @@ preflight/broken/  broken patches cb preflight must see refused by verify
 preflight/policy/  patches the build must refuse
 submissions/    landed patches
 history/v1/     the first round's results.jsonl and landed patches (not judged)
-judge/          ckit/ (the kit), c/ (driver, launcher, header), harness/ (ML-DSA-44
-                cases and the cbuild, verify, bench, cases binaries),
-                crosscheck/ (OpenSSL), vendor/
+judge/          ckit/ (the kit), c/ (driver, launcher, header, Ed25519 timer),
+                harness/ (ML-DSA-44 cases and the cbuild, verify, bench, cases
+                binaries), crosscheck/ (OpenSSL), vendor/
 ```
 
 ## Requirements
 
-The judge runs on Linux x86_64 (the `ubuntu-24.04` runner) with seccomp
-and a CPU that has AVX2, POPCNT, BMI1, BMI2 and ADX: gcc-13, clang-18,
+The judge runs on Linux x86_64 (the `ubuntu-24.04` runner) with seccomp,
+Landlock ABI 3 or later, and a CPU that has AVX2, POPCNT, BMI1, BMI2 and
+ADX: gcc-13, clang-18,
 Valgrind and binutils, plus Rust through rustup for the judge, libsodium
 (`libsodium-dev`) for the Ed25519 timing behind `implied_cpu_units`, and
 for the aarch64 build and its emulated run `gcc-13-aarch64-linux-gnu`,

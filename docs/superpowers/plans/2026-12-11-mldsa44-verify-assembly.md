@@ -201,7 +201,8 @@ around its static checks:
   phases; code only macOS or Windows (or only gcc) sees was not scanned; `src/aarch64/` never ran on
   the x86_64 judge.
 
-What changed (the challenge's docs describe each as the code does it):
+What changed (superseded in part by "The judge as it is", below; the challenge's docs describe
+the code as it is):
 
 - **Timing**: the driver's supervisor forks a fresh child per run, which closes fds 0-2 and locks
   itself with seccomp (verify thread: `exit`, `exit_group`, `rt_sigreturn`) before the tree runs;
@@ -292,6 +293,62 @@ job (`nobody`, no network). The integration ran the challenge's commands directl
 `cb score --sandbox` or cb's build sandbox: the deploy PR's CI is the first run of the new judge
 through cb.
 
+## The judge as it is (after fixes 3 to 7, 2026-12-12 and -13)
+
+Five more rounds of review and fixes (`challenges/mldsa44-verify/FIX3-NOTES.md` to
+`FIX7-NOTES.md`) changed the judge again. The challenge's docs (RULES, SCORING, SAFETY,
+THREAT_MODEL, PROMPT, SUBMITTING, README, `judge/ckit/README.md`) describe it as the code does;
+in short:
+
+- **Driver (`judge/c/runner.c`)**: one case at a time. The supervisor keeps the cases in a memfd
+  it never maps, runs under its own seccomp filter, and per run makes a fresh sealed memfd slot
+  (six pages, each field ending at a `PROT_NONE` page) and starts the child with
+  `clone(CLONE_PIDFD)` + `execveat` of the runner's own file (`pqv-child`, only fds 3-5, the one
+  variable `GLIBC_TUNABLES=glibc.pthread.rseq=0`). The child maps the slot read-only, unmaps the
+  vDSO and vvar, makes `rdtsc` fault (`PR_SET_TSC`) and `cpuid` where the CPU can
+  (`ARCH_SET_CPUID`), allows its verify thread `read` on fd 3, `write` on fd 4 and exit, and
+  writes `L`; per case a token byte and an answer byte; case i + 1 exists only after answer i.
+  Failures before the first token are the runner's (exit 70, infra); after, the candidate's
+  (exit 4/3), named by case. In-process modes (Valgrind, asan, `check-plain`): one case per
+  page-aligned stride, the rest `PROT_NONE`/unaddressable, exits 72/73/74.
+- **Timing**: CPU time from `L` (`wait4` less the child's `clock_getcpuclockid` at `L`), net of a
+  per-case overhead calibrated in every comparison on the `empty` path of the reference's phase-0
+  runner (before every 2nd block and after the last, 6 groups of K children per run; 42 groups
+  scored, 30 portable; median of the groups' least child; `overhead_us`, `overhead_se_us`,
+  `portable_overhead_us`, `overhead_groups`). Bench checks the candidate's workload answers on
+  every runner it times, counts Callgrind for the reference first. The workload's 256 twins are of
+  nine kinds and each fails only at the final `c̃` comparison.
+- **Launcher (`judge/c/pqvbox.c`, replaces `emubox.c`)**: profiles `qemu`, `valgrind`, `asan`; no
+  new privileges, fds closed, hard limits (core 0, 1,024 fds, 64 MiB files, 8 GiB AS for qemu and
+  Valgrind), Landlock ABI >= 3 required (writes only Valgrind's scratch and `/dev/null`, execute
+  only the profile's files), seccomp per profile; Valgrind's log on fd 1023 in Valgrind's reserve,
+  `F_DUPFD` out of the reserve refused. `setup.sh` self-tests every profile.
+- **Static**: x86_64 allowlist without FP arithmetic; every indirect/far branch refused (all builds
+  `-fno-jump-tables`), `66`/`67` on branches, lone prefixes, segment/control/debug/test registers,
+  APX, `notrack`/`bnd` refused; aarch64 `br`/`blr`/`ret xN≠30`, FP16 `fmov`, `pmull .1q` refused;
+  a symbol-free decode (`objdump -D -b binary`) must agree with the listing everywhere (objects,
+  linked range, cross objects incl. COFF and Mach-O); `.arch`/`.arch_extension`/`.cpu` refused;
+  trigraphs refused anywhere; `..` only out of tree directories; includes checked from `cc -E`
+  line markers; `-Wdate-time`; builds by relative path with `-ffile-prefix-map`; `-z relro -z now`
+  and `.data.rel.ro` inside `GNU_RELRO`; macOS/Windows C must equal Linux's tokens. Every tool gets
+  a fixed environment, its own process group, 4 GiB AS / 256 MiB files / 256 MiB output.
+- **Cases**: verify 112 (36 valid; new classes `crafted` (a fixed 3-byte `c̃` prefix vector),
+  `usehint`, `rare_key`, two more `edge`, three more `hint`, 14 mutation regions), differential
+  10,096 (1,250 valid; `hint_clamp`, `usehint`, `rare_key`, `edge` boundaries), every set presented
+  in seeded order; the emulated run takes every 5th differential case (2,020). Preflight: 13
+  broken patches, 33 policy patches (32 at build, `aarch64-hidden-syscall` at verify).
+
+Residual risks, recorded in THREAT_MODEL.md and RULES.md: plain loads of the process's own memory
+(auxv, images, tools' memory); `cntvct_el0` readable on aarch64; `cpuid` on CPUs without CPUID
+faulting (only the Xeon 6975P-C of the runner models has it); a `ret` to a computed address; state
+on the stack between the cases of one child; the asan profile's loader can exec another readable
+program (same filter and domain); `c̃` compares of 4-31 bytes, fixed-length squeezing and the
+count-min check untrapped; the asan profile has no address-space limit; a build failure caused by
+the judge's tools or limits, and a tool failure after `ready`, count against the entrant. Open from
+FIX7: a fresh scratch directory per build step in `judge.rs` (build finding 8), cache-key gaps in
+`setup.sh`, and `pqvbox.c`'s `WRITE_FLAGS` (with glibc's `__O_TMPFILE`, so `O_DIRECTORY`) kills a
+read-only `opendir` in the qemu and asan profiles (stricter than needed, harmless today).
+
 ## Deploy runbook (not executed; only on Ryan's word)
 
 What cb 0.6.3 does with the files (source at tag `cb-v0.6.3`, checked in scratch copies of this
@@ -321,9 +378,14 @@ Steps:
    `main` is `[]`. **Merge `main` into `mldsa44-asm` first**, so the branch has every v1 result
    line and patch (main gains landed v1 patches daily; re-run `cb pending` after the merge). Run
    `judge/crosscheck/openssl-check.sh` (OpenSSL >= 3.5) on the merged branch: its last run,
-   2026-12-11, predates the 1,024-case workload. Apply every `preflight/policy/` patch by hand on
-   both architectures (no workflow does): each must be refused at build, `aarch64-hidden-syscall`
-   at verify on x86_64. Delete the throwaway branch `spike/asm-integration` (local and
+   2026-12-11, predates the 1,024-case workload and the classes added since (`crafted`,
+   `usehint`, `rare_key`, `hint_clamp`, the new `edge` and `hint` kinds). Apply every
+   `preflight/policy/` patch (33) by hand on both architectures (no workflow does): each must be
+   refused at build, `aarch64-hidden-syscall` at verify on x86_64. Run `cb preflight` with all 13
+   `preflight/broken/` patches on Linux (FIX6's six new ones were checked only through
+   `tests/broken.rs` on macOS): each must be refused at verify, at the classes
+   `tests/broken.rs` lists. Confirm `setup.sh` prints "the launcher's self-test passed" with a
+   Landlock ABI of 3 or more on both runner images. Delete the throwaway branch `spike/asm-integration` (local and
    `origin`); `spike/native-valgrind` and `spike/walltime` are older spikes, delete them too unless
    still wanted. Close the open mldsa44-verify pull requests with the note below: a v1 pull request cut
    before the move can still pass the gate after it (a changed copy of a v1 patch that applies
@@ -367,13 +429,13 @@ Steps:
    and accept-plan then refuses every retry (it checks the stage): delete that line by hand on
    `main`, then dispatch again. Expect the same line when a run fails as infrastructure, which an
    `unstable` guard is (not checked against cb's source: look at the line's `reason`). **`unstable` depends on the
-   machine**: on the Intel Xeon 6973P-C 11 benches in 12 were `unstable` (score.sh's one retry runs
-   on the same VM, so it will likely fail again); the job log's `cpu_model` says which. If the
-   baseline lands on one, delete the line and re-dispatch: a new job gets a new VM (2 of 28 VMs
-   were 6973P-C). Do not raise `max_dispersion` to get past one model: it is what caught every A/A
-   comparison beyond ±70 bips. The same holds for promotions: an `unstable` Accept run is
-   `infra_failed`, retried by the next drain, and left for the maintainer after three; if that
-   happens on a 6973P-C, dispatch Accept again rather than change the judge.
+   machine**: with the judge as it is, 5 of 80 A/A benches were `unstable`, 4 of them on EPYC 9V45
+   VMs (earlier, on the Intel Xeon 6973P-C, 11 benches in 12; score.sh's one retry runs on the
+   same VM, so it will likely fail again); the job log's `cpu_model` says which. If the baseline
+   lands on one, delete the line and re-dispatch: a new job gets a new VM. Do not raise
+   `max_dispersion` to get past one model. The same holds for promotions: an `unstable` Accept run
+   is `infra_failed`, retried by the next drain, and left for the maintainer after three; if that
+   happens on a noisy model, dispatch Accept again rather than change the judge.
 6. **Targets**: from the baseline line's two runs, set `libsodium-ed25519`'s value to the mean of
    `reference_us_per_verify / ed25519_us_per_verify` and `cip-0206-time`'s to
    `reference_us_per_verify / 840`, with the CPU model and figures in each note; remove the
@@ -399,13 +461,16 @@ lengths is no longer one number) and its own `min_improvement_bips`.
 >
 > What changed: the baseline is now mldsa-native v2.1.0 *with* its x86_64 AVX2 and aarch64
 > backends; you may write assembly (`.S`) and intrinsics in `src/x86_64/` and `src/aarch64/`
-> (machine code checked against an allowlist: up to AVX2, BMI2 and ADX; ARMv8.0 Neon); messages
-> are 32 bytes (`mldsa44_verify(pk, msg[32], sig)`); and the score is CPU time on one core (fresh
-> sandboxed processes that may make no system call), paired against the reference on the same
-> machine, with your portable C path guarded at 8%. Your aarch64 code runs under an emulator on
+> (machine code checked against an allowlist: integer code up to AVX2, BMI2 and ADX; ARMv8.0
+> integer Neon; direct branches only); messages are 32 bytes (`mldsa44_verify(pk, msg[32],
+> sig)`); and the score is CPU time on one core (fresh sandboxed processes that see one case at a
+> time and may make no system call but the judge's own read and write, net of that protocol's
+> cost), paired against the reference on the same machine, with your portable C path guarded at
+> 8%. Your aarch64 code runs under an emulator on
 > every submission and must answer right. The record starts again at the baseline. Rules:
 > RULES.md; scoring: SCORING.md. To run the judge locally you need Linux x86_64 with AVX2, BMI2
-> and ADX; `setup.sh` now also installs the aarch64 cross compiler and `qemu-user-static`.
+> and ADX, and Landlock ABI 3 or later (Linux 6.2+, as on Ubuntu 24.04); `setup.sh` now also
+> installs the aarch64 cross compiler and `qemu-user-static`.
 >
 > Porting a v1 patch: your portable changes still belong in the portable part (`src/pqverify.c`,
 > `src/mldsa_native/`). Update the entry point to the fixed 32-byte message (drop `msglen`, call

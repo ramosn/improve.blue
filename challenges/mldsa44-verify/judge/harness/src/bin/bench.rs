@@ -9,9 +9,11 @@
 //! the candidate (C) are timed in mirrored blocks (BCCB, CBBC, ...), block k
 //! at layout phase k mod 4 (`judge::LAYOUT_PHASES`: the scored runners
 //! `gcc`, `gcc-16`, `gcc-32`, `gcc-48`), each run a fresh runner process
-//! whose supervisor forks sandboxed children (`ckit::guard`, parameters
-//! `judge::SCORED`): each child verifies every case once, its time is the
-//! CPU time the kernel accounted to it, and its answers are checked.
+//! whose supervisor starts fresh sandboxed children (`ckit::guard`,
+//! parameters `judge::SCORED`): each child verifies every case once, its
+//! time is the CPU time the kernel accounted to it from its `L`, net of the
+//! protocol's per-case overhead (calibrated on the `empty` path), and its
+//! answers are checked.
 //!
 //! - `speedup` (= `wall_speedup`): the reference's native-path time over the
 //!   candidate's, the geometric mean of `CB_PERF_BLOCKS` blocks' ratios

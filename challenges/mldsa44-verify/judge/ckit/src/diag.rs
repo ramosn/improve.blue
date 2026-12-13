@@ -7,11 +7,12 @@
 //! - answers `0`, `1`, `2` and numbers (the runner's output parsers);
 //! - a run's position: the number of answers it gave before it failed, so a
 //!   case index, named from the judge's own case list ([`case_at`]);
-//! - Valgrind's log, on a descriptor the client cannot write (the launcher
-//!   puts the judge's stderr on fd 1023, inside Valgrind's own reserve of
-//!   descriptors, and gives Valgrind `--log-fd=1023`;
-//!   Valgrind moves it out of the client's descriptor range and refuses the
-//!   client's calls on it): only lines `==<pid>== ` of the process the judge
+//! - Valgrind's log, in a file the client cannot write (the launcher opens
+//!   a file the judge made outside the run's scratch directory on fd 1023,
+//!   inside Valgrind's own reserve of descriptors, and gives Valgrind
+//!   `--log-fd=1023`; Valgrind refuses the client's calls on it, the
+//!   launcher's filter refuses an `F_DUPFD` of it out of the reserve, and
+//!   Landlock refuses reopening it): only lines `==<pid>== ` of the process the judge
 //!   started, and in them only a memcheck error's kind from a fixed list
 //!   ([`memcheck_kind`]), a location in the tree ([`Tree::location`]), and
 //!   Callgrind's one `Collected` total ([`callgrind_total`]);

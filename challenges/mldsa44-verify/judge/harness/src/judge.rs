@@ -28,10 +28,11 @@ pub const STACK_LIMIT: u64 = 64 * 1024;
 pub const LAYOUT_PHASES: [u32; 4] = [0, 16, 32, 48];
 
 // The score (SCORING.md), all its parameters here.
-/// The scored runs: each a fresh runner process whose supervisor forks this
+/// The scored runs: each a fresh runner process whose supervisor starts this
 /// many sandboxed children one after another, each verifying every case of
 /// the workload once; the run's value is the least CPU time per verify of
-/// its children (the kernel's accounting: `wait4`'s `ru_utime + ru_stime`).
+/// its children (the kernel's accounting: `wait4`'s `ru_utime + ru_stime`,
+/// from the child's `L`), net of the per-case overhead.
 /// On 40 GitHub VMs the minimum of whole-pass totals had an A/A sd of 12-15
 /// bips, as good as per-case medians (the wall-time spike, 2026-12-11).
 pub const SCORED: ckit::guard::Formula = ckit::guard::Formula { children: 5 };

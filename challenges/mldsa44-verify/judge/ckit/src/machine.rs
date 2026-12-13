@@ -7,35 +7,50 @@
 //! runs included) and each instruction checked:
 //!
 //! - **x86_64** ([`x86_allowed`]): general-purpose integer instructions
-//!   (no system, I/O, flags-register or atomic forms), SSE to SSE4.2, AVX,
-//!   AVX2, POPCNT, BMI1, BMI2, ADX, LZCNT and MOVBE, `ud2`, `nop` and the
-//!   padding forms compilers emit (`xchg ax,ax`, `data16`, `cs nop`). Refused by
-//!   name ([`x86_refused`]): system calls and software interrupts, `cpuid`,
-//!   `xgetbv`, timer, counter and random-number reads, privileged and
-//!   segment-base instructions, `pushf`/`popf`. Refused by operand or
+//!   (no system, I/O, flags-register or atomic forms; `endbr64`, `ud2`), the
+//!   integer and data-movement parts of SSE to SSE4.2, AVX and AVX2 (no
+//!   floating-point arithmetic, compare, conversion, rounding or estimate, in
+//!   legacy or VEX form), POPCNT, BMI1, BMI2, ADX, LZCNT and MOVBE, `nop` and
+//!   the padding forms compilers emit (`xchg ax,ax`, `data16`, `cs nop`).
+//!   Refused by name ([`x86_refused`]): system calls and software interrupts,
+//!   `cpuid`, `xgetbv`, timer, counter and random-number reads, privileged
+//!   and segment-base instructions, `pushf`/`popf`. Refused by operand or
 //!   encoding: anything EVEX-encoded (AVX-512: `zmm`, mask registers `k0-k7`,
 //!   `xmm16-31`/`ymm16-31`, `{...}` decorations, a 0x62 opcode byte), MMX
-//!   (`mm0-7`) and x87 (`st`), MPX and AMX registers, `fs:`/`gs:` (thread
-//!   pointer) and the `lock` prefix. x87 and MMX are refused because nothing
-//!   in a verify needs them and the vector rules are written for SSE and
-//!   AVX registers. A direct branch must land on an instruction boundary of
-//!   the linear disassembly, so bytes hidden inside another instruction
+//!   (`mm0-7`) and x87 (`st`), MPX and AMX registers, segment registers as
+//!   operands, control, debug and test registers, APX (REX2, `r16`-`r31`),
+//!   `fs:`/`gs:` (thread pointer), the `lock` prefix and the CET/MPX prefixes
+//!   (`notrack`, `bnd`). Control flow: only direct jumps and calls to a fixed
+//!   target and near `ret`; every indirect or far jump or call is refused
+//!   (the builds pass `-fno-jump-tables`), as is a `66`/`67` prefix on any
+//!   jump, call or return (Intel and AMD decode its length differently) and a
+//!   prefix on its own. A direct branch must land on an instruction boundary
+//!   of the linear disassembly, so bytes hidden inside another instruction
 //!   cannot be jumped to.
 //! - **aarch64** ([`a64_allowed`]): base A64 integer, load/store and branch
-//!   instructions, scalar floating point and ARMv8.0 AdvSIMD. Refused by name
-//!   ([`a64_refused`]): `svc`/`hvc`/`smc`, `mrs`/`msr` (no timer, counter or
-//!   ID register reads), system, cache and TLB instructions, debug traps,
-//!   barriers and wait hints, exclusive, acquire/release and LSE atomic
-//!   accesses, the SHA3 (`eor3`, `rax1`, `xar`, `bcax`), SHA512, SHA1/SHA256,
-//!   AES, SM3/SM4, CRC32, dot-product and RDM extensions (none is ARMv8.0
-//!   AdvSIMD; Valgrind 3.22 cannot run the SHA3 ones), pointer
-//!   authentication and BTI. SVE and SME are refused by their registers
-//!   (`z0-31`, `p0-15`, `za`); data words in a code section (`.word`) are
-//!   refused like undecodable bytes.
+//!   instructions, `fmov` (not its FP16 forms) and ARMv8.0 integer AdvSIMD.
+//!   Refused by name ([`a64_refused`]): `svc`/`hvc`/`smc`, `mrs`/`msr` (no
+//!   timer, counter or ID register reads), system, cache and TLB
+//!   instructions, debug traps, barriers and wait hints, exclusive,
+//!   acquire/release and LSE atomic accesses, the SHA3 (`eor3`, `rax1`,
+//!   `xar`, `bcax`), SHA512, SHA1/SHA256, AES, SM3/SM4, CRC32, dot-product
+//!   and RDM extensions (none is ARMv8.0 AdvSIMD; Valgrind 3.22 cannot run
+//!   the SHA3 ones), `pmull` on `.1q`, pointer authentication and BTI; `br`,
+//!   `blr` and `ret` through any register but `x30`. SVE and SME are refused
+//!   by their registers (`z0-31`, `p0-15`, `za`); data words in a code
+//!   section (`.word`) are refused like undecodable bytes.
 //!
 //! `(bad)`, `.inst` and other undecodable bytes in an executable section are
 //! refused. A message names the instruction, the unit, the symbol and the
 //! offset.
+//!
+//! **Without symbols too** ([`check_decode`]). objdump decodes each symbol's
+//! range on its own, so a label inside an instruction would show the check one
+//! instruction stream and the CPU another. The same bytes are also swept raw
+//! (`objdump -D -b binary`), and the two listings must agree instruction for
+//! instruction, every symbol of the code at an instruction start (aarch64
+//! code word-aligned). Mach-O objects, which GNU objdump cannot read, are
+//! checked by the raw sweep alone.
 //!
 //! **Twice.** Each unit's object is checked ([`check_disassembly`]: good
 //! messages), and then the tree's code as it is in every linked runner
@@ -43,20 +58,20 @@
 //! (an ordinary one, or one a `.reloc` directive put anywhere) is resolved
 //! only by the link, and a direct branch to another section or symbol shows
 //! in the object as a placeholder. In the linked code every executable byte
-//! of the tree is decoded in one linear sweep, every direct branch must land
-//! on an instruction boundary of that sweep or on an allowed function the
-//! judge links (a PLT entry or a defined symbol of
+//! of the tree is decoded in one linear sweep (and raw, as above), every
+//! direct branch must land on an instruction boundary of that sweep or on an
+//! allowed function the judge links (a PLT entry or a defined symbol of
 //! [`crate::toolchain::may_call`]), and the bytes are searched at every
 //! offset for Valgrind's client-request preamble ([`VALGRIND_PREAMBLES`]),
 //! which no compiler emits and which would let the tree talk to memcheck or
 //! Callgrind.
 //!
-//! **What stays unenforceable statically.** The check is a linear sweep: an
-//! indirect jump or call (`jmp reg`, `br xN`, a `ret` to an address the code
-//! pushed) to a computed address inside another instruction's bytes is not
-//! seen, and on x86_64 any byte pair (`0f 05` is `syscall`) can hide inside a
-//! longer instruction. A general every-offset scan for short opcodes would
-//! refuse honest code at random, so it is not done. That rule is review's
+//! **What stays unenforceable statically.** The check is a linear sweep, and
+//! `ret` must stay: a `ret` to an address the code computed, inside another
+//! instruction's bytes, is not seen, and on x86_64 any byte pair (`0f 05` is
+//! `syscall`) can hide inside a longer instruction. A general every-offset
+//! scan for short opcodes would refuse honest code at random, so it is not
+//! done. Nor does the check see which addresses a plain load reads. That rule is review's
 //! (RULES.md); the runner's sandbox bounds what such code could do at run
 //! time.
 

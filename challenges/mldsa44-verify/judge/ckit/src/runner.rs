@@ -81,8 +81,8 @@ impl Fail {
 }
 
 /// runner.c's exit code for its own failures (memory, stdin or stdout,
-/// usage, a CPU without the native path's ISA, CPU pinning, fork, a sandbox
-/// that could not be set up): the judge's environment, never the candidate,
+/// usage, a CPU without the native path's ISA, CPU pinning, starting a
+/// child, a sandbox that could not be set up before the first case): the judge's environment, never the candidate,
 /// unless the tree's code ran in the runner's own process (see [`Header`]).
 pub const RUNNER_FAILED: i32 = 70;
 /// runner.c's exit code when the verify reached the stack guard (built with
@@ -508,9 +508,10 @@ pub fn callgrind(
     })
 }
 
-/// One sandboxed child of a `time` run: its CPU time (the kernel's
-/// `ru_utime + ru_stime` from `wait4`), the wall time from fork to reap
-/// (reported only) and its answers, one per case in order.
+/// One sandboxed child of a `time` run: its CPU time from the moment it
+/// locked itself down (the kernel's `ru_utime + ru_stime` from `wait4`, less
+/// the child's CPU clock when it wrote `L`), the wall time from `L` to its
+/// reaping (reported only) and its answers, one per case in order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Timed {
     pub cpu_ns: u64,
@@ -519,7 +520,7 @@ pub struct Timed {
 }
 
 /// `exe <path> time <children> <cpu>`: pinned to CPU `cpu`, the runner's
-/// supervisor forks `children` sandboxed children one after another, each
+/// supervisor starts `children` fresh sandboxed children one after another, each
 /// calling every case (`names`, one per case) exactly once, in order, and
 /// prints per child its CPU and wall time and its answers. The supervisor
 /// prints everything, so output it should not have printed is the judge's

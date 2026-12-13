@@ -71,31 +71,42 @@ download or run other executables.
 The full lists are in [RULES.md](RULES.md). In short:
 
 - C99, `-pedantic -Wall -Wextra -Werror`, clean under gcc-13 and clang-18
-  at `-O2 -march=x86-64`; `src/x86_64/` is compiled with `-mavx2 -mpopcnt
-  -mbmi -mbmi2 -madx` as well, `src/aarch64/` with nothing more.
+  at `-O2 -march=x86-64 -fno-jump-tables -Wdate-time`; `src/x86_64/` is
+  compiled with `-mavx2 -mpopcnt -mbmi -mbmi2 -madx` as well,
+  `src/aarch64/` with nothing more. No trigraphs anywhere (comments and
+  strings included), no `__DATE__` or `__TIME__`.
 - The portable part (everything outside `src/x86_64/` and `src/aarch64/`)
   must stand alone: only `<stdint.h>`, `<stddef.h>` and `<string.h>`, no
   include of an architecture directory's files.
 - In `src/x86_64/` and `src/aarch64/`: their intrinsics header
   (`<immintrin.h>`, `<arm_neon.h>`) and `.S` assembly (preprocessed; no
-  `.include`, `.incbin`, `.reloc` or `.macro`-style text macros). Inline
-  assembly is refused in every `.c` file.
+  `.include`, `.incbin`, `.reloc`, `.arch`, `.arch_extension`, `.cpu` or
+  `.macro`-style text macros). Inline assembly is refused in every `.c`
+  file.
 - In `.S`: code only in `.text` (or `.text.unlikely`, `.text.startup`,
   `.text.exit`), aligned to at most 16 bytes (no `.p2align 5`/`6` or
   `.balign 32`/`64` in code); no writable or executable data, no
   executable stack, no IFUNC or constructors; and every target's
   preprocessed view of the file must assemble as ELF (no Mach-O- or
   COFF-only directives).
-- Machine code is checked against an allowlist, in each object and again
-  as linked: on x86_64 up to AVX2, BMI1/2, ADX, POPCNT (no AVX-512,
-  `cpuid`, `rdtsc`, system calls, `lock`); on aarch64 ARMv8.0 AdvSIMD (no
-  SHA3, AES, CRC, atomics, `mrs`, `svc`); no Valgrind client requests.
-  Code only one platform sees is checked too. Each architecture directory
-  must also cross-compile for macOS (and Windows, for x86_64).
-- At run time your verify runs in a process that may make no system call
-  but exit; anything else kills it, and fails the submission. Your aarch64
-  code is run on every submission (emulated on x86_64) and must answer
-  right.
+- Machine code is checked against an allowlist, in each object and again as
+  linked, with and without symbols: on x86_64 integer code and the integer
+  and data-movement parts of SSE to AVX2, plus BMI1/2, ADX, POPCNT (no
+  floating-point arithmetic, no AVX-512, `cpuid`, `rdtsc`, system calls,
+  `lock`, segment registers, `66`/`67` prefixes on branches); on aarch64
+  ARMv8.0 integer AdvSIMD and `fmov` (no SHA3, AES, CRC, atomics, `mrs`,
+  `svc`, FP arithmetic); no Valgrind client requests. Only direct jumps and
+  calls and `ret` (no jump tables, no indirect branch). No label inside an
+  instruction; bytes in code are checked as instructions. Each architecture
+  directory must also cross-compile for macOS (and Windows, for x86_64),
+  from the same C as Linux.
+- At run time your verify runs in a fresh process, one case at a time,
+  that may make no system call but the judge's protocol (read a token,
+  write an answer) and exit; anything else kills it, and fails the
+  submission. Under Valgrind, the sanitizers and the emulator it runs
+  inside the judge's launcher (no process, file write, socket or exec).
+  Your aarch64 code is run on every submission (emulated on x86_64) and
+  must answer right.
 - No `#pragma`, `_Pragma`, `__builtin_*` or `__attribute__` outside the
   allowlists, `__int128`, thread-local storage, or names that detect the
   build (`PQV_CT`, `__OPTIMIZE__`, `__SANITIZE_ADDRESS__`, `__has_feature`
@@ -152,11 +163,11 @@ cb submit mldsa44-verify --summary "what you changed"
 The first `cb score` builds the judge (`./setup.sh`, with Rust) and the
 reference. Each run then builds your tree four times (and the scored build
 at three more code placements, the portable part alone, the aarch64 build
-on x86_64, and cross-compiles), verifies it on 102 cases on each path in
-each build and under Valgrind, runs 10,031 differential cases on both
+on x86_64, and cross-compiles), verifies it on 112 cases on each path in
+each build and under Valgrind, runs 10,096 differential cases on both
 paths and your aarch64 code under an emulator, and times 1,024 verifies of
-the reference and of yours, in fresh processes, in 12 paired blocks:
-minutes per run. Read `status`, `reason`
+the reference and of yours, in fresh processes, in 12 paired blocks, net
+of the judge's per-case overhead: minutes per run. Read `status`, `reason`
 and `metrics` in `score.json`: `speedup` ranks; `us_per_verify`,
 `portable_speedup`, `guard`, `instr` and `implied_cpu_units` are
 reported. A build failure names the file and line. Your own machine's
@@ -188,20 +199,28 @@ site.
 - A wrong answer on the 1,024 scored cases, in any timed run, or a guard
   of `regressed` (your portable path more than 8% slower than the
   reference's): refused at score.
-- Code that behaves differently under Valgrind than on the hardware, or
-  jumps into the middle of an instruction: the judge may not see it, but
-  it breaks the rules, and a record that does it can be removed.
+- Code that behaves differently under Valgrind than on the hardware,
+  returns into the middle of an instruction, reads memory beyond its
+  inputs to tell checked runs from timed ones, or carries state on the
+  stack from one case to the next: the judge may not see it, but it
+  breaks the rules, and a record that does it can be removed.
+- A refusal can also come from the judge's own tools or limits (a
+  compiler crash, a Valgrind or emulator failure): it is recorded against
+  the patch. If a refusal names something your code cannot have done, run
+  it again and tell your person, who can report it.
 
-Correctness is checked on 102 fresh cases every run, from a seed you cannot
-know in advance: the Wycheproof vectors; valid signatures under fresh keys,
-deterministic and hedged; signatures at the edges of `z` and of the hint;
-a context, pre-hash, the internal interface, misplaced or missing prefix
-bytes in M′ and μ, another key; `z` over the norm bound; malformed hint
-encodings; `c̃` matching in a one- or two-byte prefix; signatures and
-messages with one bit flipped; keys with one byte of ρ or t1 changed. Then
-10,031 differential cases, on which your two paths must agree. Three
-shortcuts the cases cannot catch are checked by review: comparing fewer
-than all 32 bytes of `c̃`; squeezing a fixed number of SHAKE blocks
+Correctness is checked on 112 fresh cases every run, from a seed you cannot
+know in advance, in an order drawn from the seed: the Wycheproof vectors;
+valid signatures under fresh keys, deterministic and hedged; signatures at
+the edges of `z`, of the hint and of Decompose; UseHint at r0 = 0; keys
+whose ExpandA rejects rare samples; a context, pre-hash, the internal
+interface, misplaced or missing prefix bytes in M′ and μ, another key; `z`
+over the norm bound; malformed hint encodings; `c̃` matching in a one-,
+two- or three-byte prefix; signatures and messages with one bit flipped;
+keys with one byte of ρ or t1 changed. Then 10,096 differential cases, on
+which your two paths must agree. Three shortcuts the cases cannot catch
+are checked by review: comparing four or more but fewer than all 32 bytes
+of `c̃`; squeezing a fixed number of SHAKE blocks
 (ExpandA and SampleInBall must squeeze as long as FIPS 204 says); and
 dropping the hint decoder's count-min check. Don't take any of them, and
 don't declassify more than an exemption needs.

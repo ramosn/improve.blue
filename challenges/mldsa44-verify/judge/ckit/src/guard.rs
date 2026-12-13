@@ -5,12 +5,14 @@
 //! `phases` blocks as well as every block, so no phase always gets the same
 //! order.
 //!
-//! One run ([`run_value`]): the runner's supervisor forks
-//! [`Formula::children`] sandboxed children one after another, each calling
-//! every case exactly once, in order; a child's time is its CPU time as the
-//! kernel accounts it (`wait4`'s `ru_utime + ru_stime`), which nothing the
-//! tree's code does can change. The run's value is the minimum over its
-//! children of CPU time / cases (nanoseconds per verify). Every child's
+//! One run ([`run_value`]): the runner's supervisor starts
+//! [`Formula::children`] fresh sandboxed children one after another, each
+//! calling every case exactly once, in order; a child's time is its CPU time
+//! as the kernel accounts it from the moment it locked itself down
+//! (`wait4`'s `ru_utime + ru_stime`, less its CPU clock at `L`), which
+//! nothing the tree's code does can change. The run's value is the minimum
+//! over its children of CPU time / cases (nanoseconds per verify), less the
+//! comparison's per-case overhead ([`net`], [`overhead`]). Every child's
 //! answers are compared with the expectations: a wrong answer in a timed run
 //! is the candidate's failure (the reference's: the judge's). A block's
 //! ratio is median(B runs) / median(C runs); the result
