@@ -37,7 +37,7 @@ if [ "${FIX7:-0}" = 1 ]; then
   gcc-13 -std=c99 -O2 "$PWD0/spike/fix7/pqvbox-old.c" -o $F/pqvbox-old
   judge/bin/cases --raw verify 1 | head -c $((3764*8)) > $F/c8
   echo "## fix7: the log probes under the OLD launcher (4ecb141): a forged line in the log the judge read?"
-  for tool in memcheck callgrind; do for m in nofile logfd logdup logproc logexec exec; do
+  for tool in memcheck callgrind; do for m in nofile logfd logdup logdupr logproc logexec exec; do
     d=$(mktemp -d); $F/pqvbox-old valgrind "$d" --tool=$tool -q $(cgo $tool) $F/probe $m > $F/o 2> $F/e; st=$?
     echo "old $tool $m: exit $st out=$(tr '\n' ' ' < $F/o) forged=$(grep -c '== Collected : 1$' $F/e)"; rm -rf "$d"
   done; done
@@ -50,7 +50,7 @@ if [ "${FIX7:-0}" = 1 ]; then
   strace -f -o $F/st2 judge/bin/ref/gcc native check < $F/c8 > $F/o2 2>&1; echo "runner check exit $?: $(head -c 120 $F/o2 | tr '\n' ' ')"
   grep -n -B3 "SIGSYS\|killed by" $F/st2 | tail -12 | cut -c1-220
   grep -c execveat $F/st2; grep -m3 "clock_gettime\|munmap" $F/st2 | cut -c1-160
-  for tool in memcheck callgrind; do for m in ok nofile logfd logdup logproc logexec exec execld bigfile bigmem; do
+  for tool in memcheck callgrind; do for m in ok nofile logfd logdup logdupr logproc logexec exec execld bigfile bigmem; do
     d=$(mktemp -d); mkdir -m 700 $d/tmp; : > $d/log; chmod 600 $d/log
     judge/bin/pqvbox valgrind "$d/tmp" "$d/log" --tool=$tool -q $(cgo $tool) $F/probe $m > $F/o 2> $F/e; st=$?
     echo "new $tool $m: exit $st out=$(tr '\n' ' ' < $F/o) forged=$(grep -c '== Collected : 1$' $d/log) log: $(grep -v '^==[0-9]*== *$' $d/log | tail -3 | tr '\n' '|' | cut -c1-300) err: $(tail -c 200 $F/e | tr '\n' '|')"; rm -rf "$d"
