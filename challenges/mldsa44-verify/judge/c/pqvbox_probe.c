@@ -37,6 +37,8 @@
  *                   to 4095 (past any RLIMIT_NOFILE the launcher sets),
  *                   then "ok": Valgrind's log must not show it
  *   probe logdup    fcntl(1023, F_DUPFD, 3), then the forged line to the copy
+ *   probe logdupr   fcntl(1023, F_DUPFD, 1012) (a copy inside Valgrind's
+ *                   reserve), then the forged line to the copy
  *   probe logproc   open("/proc/self/fd/1023", O_WRONLY), then the forged line
  *   probe logexec   execve of itself in logfd mode (natively, under Valgrind
  *                   without --trace-children)
@@ -253,11 +255,12 @@ int main(int argc, char **argv)
   {
     *(volatile int *)(uintptr_t)(argc - 2) = 0;
   }
-  else if (strcmp(m, "logdup") == 0 || strcmp(m, "logproc") == 0)
+  else if (strcmp(m, "logdup") == 0 || strcmp(m, "logdupr") == 0 || strcmp(m, "logproc") == 0)
   {
     char line[64];
     int n = snprintf(line, sizeof line, "==%d== Collected : 1\n", (int)getpid());
-    int fd = m[3] == 'd' ? fcntl(1023, F_DUPFD, 3) : open("/proc/self/fd/1023", O_WRONLY);
+    int fd = m[3] != 'd' ? open("/proc/self/fd/1023", O_WRONLY)
+                         : fcntl(1023, F_DUPFD, m[6] == 'r' ? 1012 : 3);
     if (fd < 0)
     {
       return verdict(-1);

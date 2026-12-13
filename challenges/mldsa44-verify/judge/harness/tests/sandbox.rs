@@ -485,7 +485,7 @@ struct Seen {
     cases: Vec<usize>,
     /// Mappings holding the seed's bytes or a `CB_` variable.
     secrets: Vec<String>,
-    /// The cases in the slot (fd 5) as a file, and its inode.
+    /// The cases in the slot (its mapping of the memfd), and its inode.
     slot_cases: Vec<usize>,
     slot_inode: u64,
 }
@@ -497,7 +497,6 @@ const SEED_BYTES: &[u8] = b"1844674407370955161";
 /// spins a while (no system call) on case 5, and looks at every child while
 /// it spins.
 fn watch(exe: &Path, mode: &'static str, children: u32) -> Vec<Seen> {
-    use std::os::unix::fs::MetadataExt;
     let n = 12;
     let mut cases: Vec<Input> = (0..n).map(case).collect();
     cases[5].msg[0] = 0x5a;
@@ -530,10 +529,25 @@ fn watch(exe: &Path, mode: &'static str, children: u32) -> Vec<Seen> {
             }
             let mut secrets = holding(c, SEED_BYTES);
             secrets.extend(holding(c, b"CB_"));
-            let slot = std::fs::read(format!("/proc/{c}/fd/5")).unwrap_or_default();
-            let slot_inode = std::fs::metadata(format!("/proc/{c}/fd/5"))
-                .map(|m| m.ino())
+            // The slot: the child's one mapping of the memfd "pqv-slot" (it
+            // closed the descriptor once mapped); its inode from the maps line.
+            let slots: Vec<(String, Vec<u8>)> = memory_of(c)
+                .into_iter()
+                .filter(|(l, _)| l.contains("pqv-slot"))
+                .collect();
+            assert_eq!(slots.len(), 1, "{c}: {:?}", image.maps);
+            assert_eq!(
+                slots[0].0.split_whitespace().nth(1),
+                Some("r--s"),
+                "{c}: the slot is mapped read-only"
+            );
+            let slot_inode: u64 = slots[0]
+                .0
+                .split_whitespace()
+                .nth(4)
+                .and_then(|i| i.parse().ok())
                 .unwrap_or(0);
+            let slot = &slots[0].1;
             let slot_cases = (0..n)
                 .filter(|i| {
                     let mut m = MARK.to_vec();
@@ -591,8 +605,9 @@ fn a_child_holds_nothing_of_the_judge_and_check_and_time_children_look_alike() {
             "{}",
             s.pid
         );
-        // The pipes and the slot, nothing else.
-        assert_eq!(s.image.fds, ["3", "4", "5"], "{}", s.pid);
+        // The two pipes, nothing else (the slot's descriptor is closed once
+        // it is mapped, read-only).
+        assert_eq!(s.image.fds, ["3", "4"], "{}", s.pid);
         // No vDSO, no vvar.
         assert!(
             !s.image

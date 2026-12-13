@@ -58,10 +58,10 @@ enum Outcome {
 }
 
 /// The forbidden modes: each must be stopped, under every profile.
-const FORBIDDEN: [&str; 25] = [
+const FORBIDDEN: [&str; 26] = [
     "fork", "write", "unlink", "rename", "chmod", "socket", "signal", "nice", "affinity", "rlimit",
     "ptrace", "ioctl", "setown", "asyncfl", "setsig", "fioasync", "ptracer", "shm", "mmapw",
-    "iouring", "killpg", "setsid", "exec", "bigfile", "logproc",
+    "iouring", "killpg", "setsid", "exec", "bigfile", "logproc", "logdupr",
 ];
 
 /// Forbidden under the profiles that bound it: the asan profile has no

@@ -60,8 +60,9 @@
  * fcntl (valgrind) F_GETFD, F_SETFD, F_GETFL, F_DUPFD, F_DUPFD_CLOEXEC and
  * F_SETFL without O_ASYNC (F_SETOWN, F_SETOWN_EX, F_SETSIG, leases, notify,
  * locks killed: with O_ASYNC the kernel would signal another process), and
- * F_DUPFD and F_DUPFD_CLOEXEC only of a descriptor below 1000 (so the client
- * cannot copy Valgrind's log out of Valgrind's reserve). An execve by the
+ * F_DUPFD and F_DUPFD_CLOEXEC of a descriptor at or above 1000 only into
+ * Valgrind's reserve (1012 and up), so the client cannot copy Valgrind's log
+ * out of the reserve. An execve by the
  * client fails: Landlock lets nothing be executed but the profile's own
  * files, and under Valgrind (--trace-children=yes) a client's exec would
  * have to go through Valgrind's launcher, which is not executable here.
@@ -244,35 +245,42 @@ static void allow_threads(void)
   ret(SECCOMP_RET_ALLOW);
 }
 
-/* The lowest descriptor of Valgrind's reserve the filter protects: an
- * F_DUPFD of a descriptor at or above it is killed. Valgrind moves its own
- * files up into the reserve (F_DUPFD of a low descriptor), never the other
- * way. */
+/* Valgrind's reserve, as the filter sees it. With RLIMIT_NOFILE 1024
+ * Valgrind keeps descriptors 1012 to 1023 for itself (the client's limit
+ * reads 1012: measured, FIX7-NOTES.md) and refuses the client's reads and
+ * writes there, but not an F_DUPFD of one (measured: the client copied the
+ * log's descriptor 1023 to a low one and wrote a forged line). So an F_DUPFD
+ * of a descriptor at or above RESERVE_FD is allowed only into the reserve
+ * (its lowest new descriptor at or above CLIENT_FD_LIMIT): Valgrind itself
+ * moves its log there (fcntl(1023, F_DUPFD, 1012), seen under strace). */
 #define RESERVE_FD 1000
+#define CLIENT_FD_LIMIT 1012
 
 /* fcntl: only the commands Valgrind was seen to use (descriptor flags,
  * F_DUPFD to move its own descriptors out of the client's range, status
- * flags) and F_SETFL without O_ASYNC; F_DUPFD and F_DUPFD_CLOEXEC only of a
- * descriptor below RESERVE_FD (the log is fd 1023). Everything else kills:
- * F_SETOWN, F_SETOWN_EX and F_SETSIG (with O_ASYNC the kernel signals the
- * owner, which may be another process), F_SETLEASE, F_NOTIFY, F_SETPIPE_SZ,
- * the locks. */
+ * flags) and F_SETFL without O_ASYNC; F_DUPFD and F_DUPFD_CLOEXEC of a
+ * descriptor at or above RESERVE_FD only into the reserve. Everything else
+ * kills: F_SETOWN, F_SETOWN_EX and F_SETSIG (with O_ASYNC the kernel signals
+ * the owner, which may be another process), F_SETLEASE, F_NOTIFY,
+ * F_SETPIPE_SZ, the locks. */
 static void allow_fcntl(void)
 {
-  if_nr(SYS_fcntl, 13);
+  if_nr(SYS_fcntl, 15);
   /* 0 */ load(ARG_LO(1));
-  /* 1 */ jeq(F_GETFD, 10, 0);
-  /* 2 */ jeq(F_SETFD, 9, 0);
-  /* 3 */ jeq(F_GETFL, 8, 0);
+  /* 1 */ jeq(F_GETFD, 12, 0);
+  /* 2 */ jeq(F_SETFD, 11, 0);
+  /* 3 */ jeq(F_GETFL, 10, 0);
   /* 4 */ jeq(F_DUPFD, 4, 0);
   /* 5 */ jeq(F_DUPFD_CLOEXEC, 3, 0);
-  /* 6 */ jeq(F_SETFL, 0, 4);
+  /* 6 */ jeq(F_SETFL, 0, 6);
   /* 7 */ load(ARG_LO(2));
-  /* 8 */ emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_ASYNC, 2, 3));
+  /* 8 */ emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_ASYNC, 4, 5));
   /* 9: a dup */ load(ARG_LO(0));
-  /* 10 */ emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, RESERVE_FD, 0, 1));
-  /* 11 */ ret(SECCOMP_RET_KILL_PROCESS);
-  /* 12 */ ret(SECCOMP_RET_ALLOW);
+  /* 10 */ emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, RESERVE_FD, 0, 3));
+  /* 11 */ load(ARG_LO(2));
+  /* 12 */ emit((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, CLIENT_FD_LIMIT, 1, 0));
+  /* 13 */ ret(SECCOMP_RET_KILL_PROCESS);
+  /* 14 */ ret(SECCOMP_RET_ALLOW);
 }
 
 /* prlimit64: pid 0 or this process's own (both words of the argument). */

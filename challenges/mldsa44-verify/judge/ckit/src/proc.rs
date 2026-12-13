@@ -62,6 +62,14 @@ impl Limits {
         file_size: 256 << 20,
         address_space: None,
     };
+    /// A runner the judge starts itself (`check`, `time`, `entries`): no
+    /// address-space limit, as the `asan` build's runner reserves terabytes
+    /// of shadow memory (measured: it aborts under any limit up to 64 GiB),
+    /// and every runner writes no file.
+    pub const RUNNER: Limits = Limits {
+        file_size: 256 << 20,
+        address_space: None,
+    };
 }
 
 #[derive(Debug)]

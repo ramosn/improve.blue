@@ -328,14 +328,7 @@ pub fn check(
     dir: &Path,
     limit: Duration,
 ) -> Result<Checked, Fail> {
-    let o = proc::run(
-        &exe.display().to_string(),
-        &[path.arg(), "check"],
-        dir,
-        bytes,
-        limit,
-    )
-    .map_err(Fail::Infra)?;
+    let o = run_runner(exe, &[path.arg(), "check"], dir, bytes, limit)?;
     if !o.ok() {
         return Err(match header(&o.stdout) {
             Header::Ready => failed_in_process(&o, "", names, None),
@@ -355,14 +348,7 @@ pub fn check_plain_bare(
     dir: &Path,
     limit: Duration,
 ) -> Result<Checked, Fail> {
-    let o = proc::run(
-        &exe.display().to_string(),
-        &[path.arg(), "check-plain"],
-        dir,
-        bytes,
-        limit,
-    )
-    .map_err(Fail::Infra)?;
+    let o = run_runner(exe, &[path.arg(), "check-plain"], dir, bytes, limit)?;
     in_process_result(&o, "", names, None)
 }
 
@@ -393,12 +379,23 @@ pub fn check_asan(
     in_process_result(&o, "", names, facts)
 }
 
+/// Runs runner `exe` (under [`proc::Limits::RUNNER`]).
+fn run_runner(
+    exe: &Path,
+    args: &[&str],
+    dir: &Path,
+    stdin: &[u8],
+    limit: Duration,
+) -> Result<proc::Out, Fail> {
+    let e = exe.display().to_string();
+    proc::run_limited(&e, args, dir, stdin, limit, proc::Limits::RUNNER).map_err(Fail::Infra)
+}
+
 /// `exe entries`: the native entry the runner's object defines (the
 /// driver's weak reference), or None. No code of the tree runs, so a
 /// failure is the judge's.
 pub fn native_entry(exe: &Path, dir: &Path, limit: Duration) -> Result<Option<String>, Fail> {
-    let o = proc::run(&exe.display().to_string(), &["entries"], dir, b"", limit)
-        .map_err(Fail::Infra)?;
+    let o = run_runner(exe, &["entries"], dir, b"", limit)?;
     if !o.ok() {
         return Err(Fail::Infra(format!(
             "listing the entries: {}: {}",
@@ -573,14 +570,7 @@ fn time_word(
     limit: Duration,
 ) -> Result<Vec<Timed>, Fail> {
     let (k, c) = (children.to_string(), cpu.to_string());
-    let o = proc::run(
-        &exe.display().to_string(),
-        &[word, "time", &k, &c],
-        dir,
-        bytes,
-        limit,
-    )
-    .map_err(Fail::Infra)?;
+    let o = run_runner(exe, &[word, "time", &k, &c], dir, bytes, limit)?;
     if !o.ok() {
         return Err(failed_sandbox(&o, "timing run: ", names));
     }
