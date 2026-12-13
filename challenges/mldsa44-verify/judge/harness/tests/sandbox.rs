@@ -483,7 +483,7 @@ struct Seen {
     pid: u32,
     image: Image,
     cases: Vec<usize>,
-    /// Mappings holding the seed's bytes or a `CB_` variable.
+    /// Mappings holding the seed's bytes or a `CB_SEED` / `CB_PERF_*` name.
     secrets: Vec<String>,
     /// The cases in the slot (its mapping of the memfd), and its inode.
     slot_cases: Vec<usize>,
@@ -528,7 +528,9 @@ fn watch(exe: &Path, mode: &'static str, children: u32) -> Vec<Seen> {
                 continue;
             }
             let mut secrets = holding(c, SEED_BYTES);
-            secrets.extend(holding(c, b"CB_"));
+            // (Not a bare "CB_": glibc's read-only data holds one.)
+            secrets.extend(holding(c, b"CB_SEED"));
+            secrets.extend(holding(c, b"CB_PERF"));
             // The slot: the child's one mapping of the memfd "pqv-slot" (it
             // closed the descriptor once mapped); its inode from the maps line.
             let slots: Vec<(String, Vec<u8>)> = memory_of(c)
@@ -579,6 +581,7 @@ fn a_child_holds_nothing_of_the_judge_and_check_and_time_children_look_alike() {
     // supervisor) may hold it. (Set before any runner starts in this test;
     // other tests do not read it.)
     std::env::set_var("CB_SEED", &SEED[8..]);
+    std::env::set_var("CB_PERF_BLOCKS", "12");
     // About a second of spinning on case 5, with no system call.
     let Some(exe) = build(
         "image",
